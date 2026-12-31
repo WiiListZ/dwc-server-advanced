@@ -1,7 +1,8 @@
-import { Ban, DoorOpen, Home, LogOut, MessageSquare, Moon, RefreshCw, Settings, Sun, UserMinus, UserRound } from "lucide-react"
+import { Ban, DoorOpen, Home, LogOut, MessageSquare, Moon, RadioTower, RefreshCw, Settings, Sun, UserMinus, UserRound } from "lucide-react"
 import { useTheme } from "next-themes"
 import { useEffect, useMemo, useState } from "react"
 
+import { GameName } from "@/components/game-name"
 import { logout } from "@/components/site-header"
 import {
   Command,
@@ -14,7 +15,7 @@ import {
   CommandSeparator,
   CommandShortcut,
 } from "@/components/ui/command"
-import { NAV_ITEMS } from "@/pages/panel/nav"
+import { allowedViews, NAV_ITEMS } from "@/pages/panel/nav"
 import { sectionAllowed, usePanel } from "@/pages/panel/panel-context"
 
 export function useCommandMenu() {
@@ -44,7 +45,7 @@ export function CommandMenu({ open, onOpenChange }: { open: boolean; onOpenChang
 
   return (
     <CommandDialog open={open} onOpenChange={onOpenChange} title="Command menu" description="Find a player, a room or an action." className="sm:max-w-xl">
-      <Command>
+      <Command label="Find a player, a room or an action">
         <CommandInput placeholder="Find a player, a room, or type an action…" />
         <CommandList className="max-h-[420px]">
           <CommandEmpty>No results found.</CommandEmpty>
@@ -53,7 +54,7 @@ export function CommandMenu({ open, onOpenChange }: { open: boolean; onOpenChang
               {players.map((u) => (
                 <CommandItem key={`p-${u.pid}-${u.fc}`} value={`player ${u.name} ${u.fc ?? ""} ${u.pid ?? ""}`} onSelect={() => run(() => openPlayer({ pid: u.pid, fc: u.fc, name: u.name }))}>
                   <UserRound /> {u.name || u.fc}
-                  <span className="text-xs text-muted-foreground">{u.game}</span>
+                  <GameName name={u.game} className="text-xs text-muted-foreground" />
                   <CommandShortcut className="font-mono tracking-normal">{u.fc || u.pid}</CommandShortcut>
                 </CommandItem>
               ))}
@@ -65,7 +66,7 @@ export function CommandMenu({ open, onOpenChange }: { open: boolean; onOpenChang
                 <CommandItem key={`r-${r.id}`} value={`room ${r.id} ${r.game} ${r.type}`} onSelect={() => run(() => openRoom(r.id))}>
                   <DoorOpen /> <span className="font-mono">{r.id}</span>
                   <span className="text-xs text-muted-foreground">
-                    {r.game} · {r.type}
+                    <GameName name={r.game} /> · {r.type}
                   </span>
                   <CommandShortcut>{Object.keys(r.players || {}).length}</CommandShortcut>
                 </CommandItem>
@@ -100,13 +101,27 @@ export function CommandMenu({ open, onOpenChange }: { open: boolean; onOpenChang
           </CommandGroup>
           <CommandSeparator />
           <CommandGroup heading="Go to">
-            {sections.map((item) => (
-              <CommandItem key={item.id} value={`go ${item.label}`} onSelect={() => run(() => navigate(item.id))}>
-                <item.icon /> {item.label}
-              </CommandItem>
-            ))}
+            {sections.flatMap((item) => {
+              const views = allowedViews(item, account)
+              if (views.length < 2) {
+                return (
+                  <CommandItem key={item.id} value={`go ${item.label}`} onSelect={() => run(() => navigate(item.id))}>
+                    <item.icon /> {item.label}
+                  </CommandItem>
+                )
+              }
+              return views.map((view) => (
+                <CommandItem key={`${item.id}-${view.id}`} value={`go ${item.label} ${view.label}`} onSelect={() => run(() => navigate(item.id, view.id))}>
+                  <view.icon /> {view.label}
+                  <span className="text-xs text-muted-foreground">{item.label}</span>
+                </CommandItem>
+              ))
+            })}
             <CommandItem value="go public status page" onSelect={() => run(() => window.location.assign("/"))}>
-              <Home /> Public status page
+              <Home /> Public page
+            </CommandItem>
+            <CommandItem value="go my open host settings" onSelect={() => run(() => window.location.assign("/settings#open-host"))}>
+              <RadioTower /> My Open Host
             </CommandItem>
             <CommandItem value="go account settings" onSelect={() => run(() => window.location.assign("/settings"))}>
               <Settings /> Account settings
@@ -118,7 +133,7 @@ export function CommandMenu({ open, onOpenChange }: { open: boolean; onOpenChang
               {resolvedTheme === "dark" ? <Sun /> : <Moon />} Switch to {resolvedTheme === "dark" ? "light" : "dark"} theme
             </CommandItem>
             <CommandItem value="logout sign out" onSelect={() => run(() => void logout())}>
-              <LogOut /> Logout
+              <LogOut /> Sign out
             </CommandItem>
           </CommandGroup>
         </CommandList>

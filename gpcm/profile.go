@@ -85,7 +85,7 @@ func (g *GameSpySession) getProfile(command common.GameSpyCommand) {
 func (g *GameSpySession) updateProfile(command common.GameSpyCommand) {
 	openHostChanged := false
 	openHostNew := false
-	if openHost, ok := command.OtherValues["wl:oh"]; ok {
+	if openHost, ok := command.OtherValues["wl:oh"]; ok && g.User.RightOpenHost {
 		enabled := openHost != "0"
 		if g.User.OpenHost != enabled {
 			openHostChanged = true
@@ -97,7 +97,7 @@ func (g *GameSpySession) updateProfile(command common.GameSpyCommand) {
 			} else {
 				g.User.OpenHostMode = database.OpenHostModeDisabled
 			}
-			g.openHostDisabledLocked(false)
+			g.openHostDisabledLocked()
 			if enabled {
 				g.openHostEnabled(true, false)
 			}
@@ -141,11 +141,26 @@ func SetOpenHostMode(profileID uint32, mode string, list []uint32) bool {
 
 	// Reconcile both directions: drop ties no longer warranted, then add
 	// ties newly warranted by the updated mode.
-	session.openHostDisabledLocked(false)
+	session.openHostDisabledLocked()
 	if session.User.OpenHost {
 		session.openHostEnabled(true, false)
 	}
 	return true
+}
+
+// SetOpenHostRight applies a permission change to a logged-in session. Losing
+// the right also turns Open Host off.
+func SetOpenHostRight(profileID uint32, allowed bool) {
+	mutex.Lock()
+	if session, ok := sessions[profileID]; ok {
+		session.User.RightOpenHost = allowed
+	}
+	mutex.Unlock()
+
+	if !allowed {
+		SetOpenHostMode(profileID, database.OpenHostModeDisabled, nil)
+		qr2.SetOpenHostMode(profileID, database.OpenHostModeDisabled, nil)
+	}
 }
 
 func VerifyPlayerSearch(profileId uint32, sessionKey int32, gameName string) (string, bool) {

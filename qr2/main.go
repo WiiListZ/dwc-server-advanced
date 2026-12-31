@@ -5,6 +5,7 @@ import (
 	"dwc-server-advanced/database"
 	"dwc-server-advanced/logging"
 	"encoding/binary"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -49,22 +50,7 @@ func StartServer(reload bool) {
 	}
 
 	db = database.Start(config)
-	if err := db.UpdatePanelTables(); err != nil {
-		panic(err)
-	}
 	matchLogStoreReady.Store(true)
-
-	if config.EventReporting.LogToDatabase {
-		db.RegisterEvents(config, []string{
-			"group_created",
-			"group_deleted",
-			"group_joined",
-			"group_left",
-			"group_host_changed",
-			"natneg_succeeded",
-			"natneg_failed",
-		})
-	}
 
 	masterConn = conn
 	inShutdown.Store(false)
@@ -97,10 +83,6 @@ func StartServer(reload bool) {
 	go func() {
 		defer waitGroup.Done()
 
-		// Close the listener when the application closes.
-		defer func() {
-			common.ShouldNotError(conn.Close())
-		}()
 		logging.Notice("QR2", "Listening on", aurora.BrightCyan(address))
 
 		for {
@@ -110,20 +92,23 @@ func StartServer(reload bool) {
 
 			buf := make([]byte, 1024)
 			n, addr, err := conn.ReadFrom(buf)
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			if err != nil || n == 0 {
 				continue
 			}
 
 			waitGroup.Add(1)
 
-			go handleConnection(conn, *addr.(*net.UDPAddr), buf)
+			go handleConnection(conn, *addr.(*net.UDPAddr), buf[:n])
 		}
 	}()
 }
 
 func Shutdown() {
 	inShutdown.Store(true)
-	common.ShouldNotError(masterConn.Close())
+	_ = masterConn.Close()
 	waitGroup.Wait()
 
 	mutex.Lock()
@@ -155,12 +140,19 @@ func Shutdown() {
 
 func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte) {
 	defer waitGroup.Done()
+	defer logging.RecoverPacket("QR2", addr.String())
 
 	packetType := buffer[0]
 	moduleName := "QR2:" + addr.String()
 
 	var session *Session
 	if packetType != HeartbeatRequest && packetType != AvailableRequest {
+		if len(buffer) < 5 {
+			logging.Error(moduleName, "Packet is too short")
+			logging.ReportMalformedPacket("QR2", addr.String(), "packet is too short")
+			return
+		}
+
 		mutex.Lock()
 
 		var ok bool
@@ -187,9 +179,10 @@ func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte) {
 		if session.Challenge != "" {
 			// TODO: Verify the challenge
 			session.Authenticated = true
+			sessionID := session.SessionID
 			mutex.Unlock()
 
-			_, _ = conn.WriteTo(createResponseHeader(ClientRegisteredReply, session.SessionID), &addr)
+			_, _ = conn.WriteTo(createResponseHeader(ClientRegisteredReply, sessionID), &addr)
 		} else {
 			mutex.Unlock()
 		}
@@ -216,11 +209,7 @@ func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte) {
 
 		// In case ClientExploitReply is lost, this can be checked as well
 		// This would be sent either after the payload is downloaded, or the client is already patched
-		session.ExploitReceived = true
-		if login := session.login; login != nil {
-			login.NeedsExploit = false
-		}
-
+		session.setExploitReceived()
 		session.messageAckWaker.Assert()
 		return
 
@@ -228,7 +217,9 @@ func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte) {
 		// logging.Info(moduleName, "Command:", aurora.Yellow("KEEPALIVE"))
 		_, _ = conn.WriteTo(createResponseHeader(KeepAliveRequest, 0), &addr)
 
+		mutex.Lock()
 		session.LastKeepAlive = time.Now().UTC().Unix()
+		mutex.Unlock()
 		return
 
 	case AvailableRequest:
@@ -242,14 +233,21 @@ func handleConnection(conn net.PacketConn, addr net.UDPAddr, buffer []byte) {
 	case ClientExploitReply:
 		logging.Info(moduleName, "Command:", aurora.Yellow("CLIENT_EXPLOIT_ACK"))
 
-		session.ExploitReceived = true
-		if login := session.login; login != nil {
-			login.NeedsExploit = false
-		}
+		session.setExploitReceived()
 
 	default:
 		logging.Error(moduleName, "Unknown command:", aurora.Yellow(buffer[0]))
 		return
+	}
+}
+
+func (session *Session) setExploitReceived() {
+	mutex.Lock()
+	defer mutex.Unlock()
+
+	session.ExploitReceived = true
+	if session.login != nil {
+		session.login.NeedsExploit = false
 	}
 }
 

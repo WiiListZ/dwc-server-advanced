@@ -31,33 +31,38 @@ func (session *NATNEGSession) sendConnectRequests(moduleName string) {
 			destination.ConnectingIndex = id
 			destination.ConnectAck = false
 
-			go func(session *NATNEGSession, sender *NATNEGClient, destination *NATNEGClient) {
-				for {
-					if !session.Open {
-						return
-					}
-
-					check := false
-
-					if !destination.ConnectAck && destination.ConnectingIndex == sender.Index {
-						check = true
-						sender.sendConnectRequestPacket(natnegConn, destination, session.Version)
-					}
-
-					if !sender.ConnectAck && sender.ConnectingIndex == destination.Index {
-						check = true
-						destination.sendConnectRequestPacket(natnegConn, sender, session.Version)
-					}
-
-					if !check {
-						return
-					}
-
+			go func(sender *NATNEGClient, destination *NATNEGClient) {
+				for session.repeatConnectRequests(sender, destination) {
 					time.Sleep(500 * time.Millisecond)
 				}
-			}(session, sender, destination)
+			}(sender, destination)
+
+			// The sender is busy now, the others wait for its report
+			break
 		}
 	}
+}
+
+// repeatConnectRequests sends the connect requests two clients have not
+// confirmed yet. It returns false when there is nothing left to send.
+func (session *NATNEGSession) repeatConnectRequests(sender *NATNEGClient, destination *NATNEGClient) bool {
+	session.mutex.Lock()
+	defer session.mutex.Unlock()
+
+	if !session.Open {
+		return false
+	}
+
+	sent := false
+	if !destination.ConnectAck && destination.ConnectingIndex == sender.Index {
+		sent = true
+		sender.sendConnectRequestPacket(natnegConn, destination, session.Version)
+	}
+	if !sender.ConnectAck && sender.ConnectingIndex == destination.Index {
+		sent = true
+		destination.sendConnectRequestPacket(natnegConn, sender, session.Version)
+	}
+	return sent
 }
 
 func (client *NATNEGClient) sendConnectRequestPacket(conn net.PacketConn, destination *NATNEGClient, version byte) {
@@ -69,12 +74,21 @@ func (client *NATNEGClient) sendConnectRequestPacket(conn net.PacketConn, destin
 	connectHeader = append(connectHeader, 0x42, 0x00)
 
 	destIPAddr, err := net.ResolveUDPAddr("udp", destination.NegotiateIP)
-	common.ShouldNotError(err)
+	if err != nil {
+		logging.Error("NATNEG", "Invalid client address:", err)
+		return
+	}
 	_, _ = conn.WriteTo(connectHeader, destIPAddr)
 }
 
 func (session *NATNEGSession) handleConnectReply(conn net.PacketConn, addr net.Addr, buffer []byte, moduleName string, version byte) {
-	common.MaybeUnused(conn, addr, buffer, moduleName, version)
+	common.MaybeUnused(conn, version)
+
+	if len(buffer) < 2 {
+		logging.Error(moduleName, "Invalid packet size")
+		logging.ReportMalformedPacket("NATNEG", addr.String(), "connect reply is too short")
+		return
+	}
 
 	// portType := buffer[0]
 	clientIndex := buffer[1]

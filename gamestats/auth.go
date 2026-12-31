@@ -44,6 +44,13 @@ func (g *GameStatsSession) authp(command common.GameSpyCommand) {
 		},
 	}
 
+	if g.gameInfo == nil {
+		// authp is only valid after auth, which picks the game
+		logging.Error(g.ModuleName, "authp received before auth")
+		g.Write(errorCmd)
+		return
+	}
+
 	if lid != "" {
 		var err error
 		g.LoginID, err = strconv.Atoi(lid)

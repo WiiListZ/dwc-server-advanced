@@ -1,20 +1,22 @@
-import { CalendarDays, EyeOff, Gamepad2, MoreHorizontal, Pencil, Timer, Trophy, Users } from "lucide-react"
 import { useCallback, useEffect, useState } from "react"
 import { toast } from "sonner"
 
 import { useConfirm } from "@/components/confirm"
-import { SiteHeader } from "@/components/site-header"
-import { UserAvatar } from "@/components/user-avatar"
-import { Badge } from "@/components/ui/badge"
+import { CopyButton } from "@/components/copy-button"
+import { FormSection, FormSections } from "@/components/form-section"
+import { GameName } from "@/components/game-name"
+import { SiteShell } from "@/components/site-header"
+import { StatRow } from "@/components/stat-row"
+import { StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
-import { Separator } from "@/components/ui/separator"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { UserAvatar } from "@/components/user-avatar"
 import { ApiError, api, errorMessage, post, type PublicProfile } from "@/lib/api"
 import { relativeTime, roleLabel, roomStateLabel } from "@/lib/format"
 import { useInterval, useSession } from "@/lib/hooks"
+import { roomKindLabel } from "@/lib/mkw"
 
 function usernameFromPath() {
   const raw = window.location.pathname.replace(/^\/u\//, "").replace(/\/$/, "")
@@ -25,42 +27,17 @@ function usernameFromPath() {
   }
 }
 
-function StatusLine({ status, linked }: { status: PublicProfile["status"]; linked: boolean }) {
-  if (!linked) return <p className="text-sm text-muted-foreground">No console linked yet.</p>
-  if (!status.online) {
-    return (
-      <p className="flex items-center gap-2 text-sm text-muted-foreground">
-        <span className="size-2 rounded-full bg-muted-foreground/40" aria-hidden /> Offline
-      </p>
-    )
-  }
-  const room = status.room
-  return (
-    <div className="grid gap-1 text-sm">
-      <p className="flex items-center gap-2 font-medium">
-        <span className="size-2 rounded-full bg-foreground" aria-hidden />
-        Playing {status.game || status.game_code}
-        {status.name && <span className="font-normal text-muted-foreground">as {status.name}</span>}
-      </p>
-      <p className="pl-4 text-muted-foreground">
-        {room
-          ? `${room.host ? "Hosting" : "In"} a ${room.type === "private" ? "private" : "public"} room · ${room.players} player${room.players === 1 ? "" : "s"}${room.state ? ` · ${roomStateLabel(room.state)}` : ""}${room.rk ? ` · ${room.rk}` : ""}`
-          : "In the menus, not in a room"}
-      </p>
-    </div>
-  )
-}
-
-function Stat({ icon: Icon, label, value, hint }: { icon: typeof Trophy; label: string; value: React.ReactNode; hint?: string }) {
-  return (
-    <div className="grid gap-1 rounded-lg border p-4">
-      <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
-        <Icon className="size-3.5" /> {label}
-      </span>
-      <span className="text-2xl font-semibold tracking-tight tabular-nums">{value}</span>
-      {hint && <span className="text-xs text-muted-foreground">{hint}</span>}
-    </div>
-  )
+/** What the player is doing right now, in one line. */
+function nowPlaying({ room }: PublicProfile["status"]) {
+  if (!room) return "In the menus, not in a room"
+  return [
+    `${room.host ? "Hosting" : "In"} a ${room.type === "private" ? "private" : "public"} room`,
+    `${room.players} player${room.players === 1 ? "" : "s"}`,
+    room.state && roomStateLabel(room.state),
+    room.rk && roomKindLabel(room.rk),
+  ]
+    .filter(Boolean)
+    .join(" · ")
 }
 
 export function ProfilePage() {
@@ -75,7 +52,8 @@ export function ProfilePage() {
       setProfile(await api<PublicProfile>(`/api/public/profiles/${encodeURIComponent(username)}`))
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) setMissing(true)
-      else toast.error(errorMessage(error))
+      // The page polls: one message is enough while the server is away.
+      else toast.error(errorMessage(error), { id: "profile" })
     }
   }, [username])
 
@@ -107,143 +85,137 @@ export function ProfilePage() {
   }
 
   const stats = profile?.stats
+  const status = profile?.status
 
   return (
-    <div className="min-h-svh bg-background">
-      <SiteHeader session={session} page="profile" subtitle="Profile" />
-      <main className="mx-auto grid max-w-3xl gap-6 px-4 py-10">
-        {missing ? (
-          <Empty className="border">
-            <EmptyHeader>
-              <EmptyTitle>Profile not found</EmptyTitle>
-              <EmptyDescription>There is no account called {username}.</EmptyDescription>
-            </EmptyHeader>
-          </Empty>
-        ) : !profile ? (
-          <>
-            <div className="flex items-center gap-5">
-              <Skeleton className="size-24 rounded-full" />
-              <div className="grid gap-2">
-                <Skeleton className="h-8 w-48" />
-                <Skeleton className="h-4 w-32" />
-              </div>
+    <SiteShell session={session} page={profile?.is_own ? "own-profile" : "profile"}>
+      {missing ? (
+        <Empty className="border">
+          <EmptyHeader>
+            <EmptyTitle>Profile not found</EmptyTitle>
+            <EmptyDescription>There is no account called {username}.</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      ) : !profile || !status ? (
+        <div className="grid gap-8">
+          <div className="flex items-center gap-4">
+            <Skeleton className="size-16 rounded-full" />
+            <div className="grid gap-2">
+              <Skeleton className="h-7 w-48" />
+              <Skeleton className="h-4 w-32" />
             </div>
-            <Skeleton className="h-40 w-full" />
-          </>
-        ) : (
-          <>
-            <section className="flex flex-col gap-5 sm:flex-row sm:items-center">
-              <UserAvatar name={profile.username} src={profile.avatar_url} className="size-24" fallbackClassName="text-2xl" />
-              <div className="grid min-w-0 flex-1 gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h1 className="truncate text-3xl font-semibold tracking-tight">{profile.username}</h1>
-                  {profile.role !== "player" && <Badge variant="secondary">{roleLabel(profile.role)}</Badge>}
-                </div>
-                <p className="flex items-center gap-1.5 text-sm text-muted-foreground">
-                  <CalendarDays className="size-3.5" /> Member since {new Date(profile.created).toLocaleDateString("en", { year: "numeric", month: "long" })}
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                {profile.is_own && (
-                  <Button asChild variant="outline" size="sm">
-                    <a href="/settings">
-                      <Pencil data-icon="inline-start" /> Edit profile
-                    </a>
-                  </Button>
-                )}
-                {profile.can_moderate && !profile.is_own && (
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <Button variant="outline" size="icon-sm" aria-label="Moderate profile">
-                        <MoreHorizontal />
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      <DropdownMenuLabel>Moderation</DropdownMenuLabel>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuItem variant="destructive" disabled={!profile.avatar_url} onSelect={() => void moderate("avatar")}>
-                        Remove avatar
-                      </DropdownMenuItem>
-                      <DropdownMenuItem variant="destructive" disabled={!profile.bio} onSelect={() => void moderate("bio")}>
-                        Clear bio
-                      </DropdownMenuItem>
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                )}
-              </div>
-            </section>
+          </div>
+          <Skeleton className="h-40 w-full" />
+        </div>
+      ) : (
+        <div className="grid gap-8">
+          <div className="flex flex-wrap items-center gap-4">
+            <UserAvatar name={profile.username} src={profile.avatar_url} className="size-16" fallbackClassName="text-xl" />
+            <div className="grid min-w-0 flex-1 gap-1">
+              <h1 className="truncate text-2xl font-semibold tracking-tight">{profile.username}</h1>
+              <p className="text-sm text-muted-foreground">
+                {[profile.role !== "player" && roleLabel(profile.role), `Member since ${new Date(profile.created).toLocaleDateString("en", { year: "numeric", month: "long" })}`].filter(Boolean).join(" · ")}
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2 empty:hidden">
+              {profile.is_own && (
+                <Button asChild variant="outline">
+                  <a href="/settings#profile">Edit profile</a>
+                </Button>
+              )}
+              {profile.can_moderate && !profile.is_own && profile.avatar_url && (
+                <Button variant="outline" onClick={() => void moderate("avatar")}>
+                  Remove avatar
+                </Button>
+              )}
+              {profile.can_moderate && !profile.is_own && profile.bio && (
+                <Button variant="outline" onClick={() => void moderate("bio")}>
+                  Clear bio
+                </Button>
+              )}
+            </div>
+          </div>
 
-            <Card>
-              <CardContent className="grid gap-5">
-                {profile.bio ? (
-                  <p className="text-sm leading-relaxed break-words whitespace-pre-line">{profile.bio}</p>
-                ) : (
-                  <p className="text-sm text-muted-foreground">{profile.is_own ? "You have not written a bio yet." : "No bio yet."}</p>
-                )}
-                <Separator />
-                <StatusLine status={profile.status} linked={profile.linked} />
-              </CardContent>
-            </Card>
+          {stats && (
+            <StatRow
+              stats={[
+                { name: "Matches", value: stats.matches, note: stats.last_match ? `Last ${relativeTime(stats.last_match)}` : "None logged" },
+                { name: "Versus rating", value: stats.vr, note: "Mario Kart Wii" },
+                { name: "Battle rating", value: stats.br, note: "Mario Kart Wii" },
+                { name: "Time trials", value: stats.time_trials, note: "Ghosts uploaded" },
+              ]}
+            />
+          )}
 
-            {stats ? (
-              <Card>
-                <CardHeader>
-                  <CardTitle>Stats</CardTitle>
-                  <CardDescription>
-                    From the matches the server has logged for this account's consoles.
-                    {profile.is_own && !profile.show_stats && " Hidden from everyone else: only you can see them."}
-                  </CardDescription>
-                </CardHeader>
-                <CardContent className="grid gap-5">
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                    <Stat icon={Users} label="Matches" value={stats.matches} hint={stats.last_match ? `last ${relativeTime(stats.last_match)}` : "none logged"} />
-                    <Stat icon={Trophy} label="Versus rating" value={stats.vr ?? "-"} hint="Mario Kart Wii" />
-                    <Stat icon={Trophy} label="Battle rating" value={stats.br ?? "-"} hint="Mario Kart Wii" />
-                    <Stat icon={Timer} label="Time trials" value={stats.time_trials} hint="ghosts uploaded" />
-                  </div>
-                  {(stats.games.length > 0 || (profile.profiles?.length ?? 0) > 0) && (
-                    <div className="grid gap-4 sm:grid-cols-2">
-                      {stats.games.length > 0 && (
-                        <div className="grid gap-2">
-                          <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                            <Gamepad2 className="size-3.5" /> Games played
-                          </span>
-                          <div className="flex flex-wrap gap-1.5">
-                            {stats.games.map((game) => (
-                              <Badge key={game} variant="outline">
-                                {game}
-                              </Badge>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                      {(profile.profiles?.length ?? 0) > 0 && (
-                        <div className="grid gap-2">
-                          <span className="text-xs text-muted-foreground">Game profiles</span>
-                          <ul className="grid gap-1 text-sm">
-                            {profile.profiles!.map((p, i) => (
-                              <li key={i} className="flex items-center justify-between gap-3">
-                                <span className="truncate">{p.name || "Unnamed"}</span>
-                                {p.fc && <span className="font-mono text-xs text-muted-foreground">{p.fc}</span>}
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-            ) : (
-              !profile.show_stats && (
-                <p className="flex items-center gap-2 text-sm text-muted-foreground">
-                  <EyeOff className="size-4" /> {profile.username} keeps their stats private.
-                </p>
-              )
+          <FormSections>
+            <FormSection title="Status">
+              <div className="grid gap-1 text-sm">
+                <StatusBadge tone={status.online ? "success" : "neutral"} className="font-medium">
+                  {status.online ? "Online" : profile.linked ? "Offline" : "No console linked yet"}
+                </StatusBadge>
+                {status.online && (
+                  <>
+                    <p>
+                      Playing <GameName name={status.game || status.game_code} />
+                      {status.name && ` as ${status.name}`}
+                    </p>
+                    <p className="text-muted-foreground">{nowPlaying(status)}</p>
+                  </>
+                )}
+              </div>
+            </FormSection>
+            {(profile.bio || profile.is_own) && (
+              <FormSection title="About">
+                <p className="max-w-prose text-sm leading-6 break-words whitespace-pre-line">{profile.bio || <span className="text-muted-foreground">You have not written a bio yet.</span>}</p>
+              </FormSection>
             )}
-          </>
-        )}
-      </main>
-    </div>
+            {(profile.profiles?.length ?? 0) > 0 && (
+              <FormSection title="Friend codes">
+                <div className="overflow-hidden rounded-lg border">
+                  <Table>
+                    <TableHeader>
+                      <TableRow className="hover:bg-transparent">
+                        <TableHead className="px-3">Name</TableHead>
+                        <TableHead className="px-3">Friend code</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {profile.profiles!.map((p, i) => (
+                        <TableRow key={i}>
+                          <TableCell className="px-3 font-medium whitespace-normal">{p.name || "Unnamed"}</TableCell>
+                          <TableCell className="px-3 font-mono">
+                            {p.fc ? (
+                              <span className="flex items-center gap-1">
+                                {p.fc} <CopyButton value={p.fc} label="Copy friend code" />
+                              </span>
+                            ) : (
+                              "-"
+                            )}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              </FormSection>
+            )}
+            {!!stats?.games.length && (
+              <FormSection title="Games played">
+                <ul className="grid gap-x-6 gap-y-1.5 text-sm sm:grid-cols-2">
+                  {stats.games.map((game) => (
+                    <li key={game}>
+                      <GameName name={game} />
+                    </li>
+                  ))}
+                </ul>
+              </FormSection>
+            )}
+          </FormSections>
+
+          {profile.is_own && !profile.show_stats && <p className="text-sm text-muted-foreground">Your stats are hidden from everyone else: only you can see them.</p>}
+          {!stats && !profile.show_stats && <p className="text-sm text-muted-foreground">{profile.username} keeps their stats private.</p>}
+        </div>
+      )}
+    </SiteShell>
   )
 }

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"dwc-server-advanced/common"
 	"dwc-server-advanced/logging"
+	"dwc-server-advanced/qr2"
 	"encoding/binary"
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -78,6 +80,9 @@ type NATNEGClient struct {
 	GameName        string
 }
 
+// maxSessions bounds the memory a flood of packets with made-up cookies uses.
+const maxSessions = 20000
+
 var (
 	sessions   = map[uint32]*NATNEGSession{}
 	mutex      = sync.RWMutex{}
@@ -128,10 +133,6 @@ func StartServer(reload bool) {
 	go func() {
 		defer waitGroup.Done()
 
-		// Close the listener when the application closes.
-		defer func() {
-			common.ShouldNotError(conn.Close())
-		}()
 		logging.Notice("NATNEG", "Listening on", aurora.BrightCyan(address))
 
 		for {
@@ -141,6 +142,9 @@ func StartServer(reload bool) {
 
 			buffer := make([]byte, 1024)
 			size, addr, err := conn.ReadFrom(buffer)
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			if err != nil {
 				continue
 			}
@@ -154,7 +158,7 @@ func StartServer(reload bool) {
 
 func Shutdown() {
 	inShutdown.Store(true)
-	common.ShouldNotError(natnegConn.Close())
+	_ = natnegConn.Close()
 	waitGroup.Wait()
 
 	// Save state
@@ -177,10 +181,12 @@ func Shutdown() {
 
 func handleConnection(conn net.PacketConn, addr net.Addr, buffer []byte) {
 	defer waitGroup.Done()
+	defer logging.RecoverPacket("NATNEG", addr.String())
 
 	// Validate the packet magic
 	if len(buffer) < 12 || !bytes.Equal(buffer[:6], []byte{0xfd, 0xfc, 0x1e, 0x66, 0x6a, 0xb2}) {
 		logging.Error("NATNEG:"+addr.String(), "Invalid packet header")
+		logging.ReportMalformedPacket("NATNEG", addr.String(), "invalid packet header")
 		return
 	}
 
@@ -202,6 +208,12 @@ func handleConnection(conn net.PacketConn, addr net.Addr, buffer []byte) {
 		mutex.Lock()
 		var exists bool
 		session, exists = sessions[cookie]
+		if !exists && len(sessions) >= maxSessions {
+			mutex.Unlock()
+			logging.Error(moduleName, "Too many open sessions")
+			logging.ReportMalformedPacket("NATNEG", addr.String(), "too many open negotiations")
+			return
+		}
 		if !exists {
 			logging.Info(moduleName, "Creating session")
 			session = &NATNEGSession{
@@ -297,17 +309,26 @@ func closeSession(moduleName string, session *NATNEGSession) {
 		return
 	}
 
-	session.Open = false
 	delete(sessions, session.Cookie)
 	mutex.Unlock()
 
 	session.mutex.Lock()
 	defer session.mutex.Unlock()
+	session.Open = false
 
 	// Disconnect each client
+	reported := map[[2]byte]bool{}
 	for _, client := range session.Clients {
 		if client.ConnectingIndex == client.Index {
 			continue
+		}
+
+		if peer := session.Clients[client.ConnectingIndex]; peer != nil {
+			pair := [2]byte{min(client.Index, peer.Index), max(client.Index, peer.Index)}
+			if !reported[pair] {
+				reported[pair] = true
+				qr2.ProcessNATNEGReport(qr2.NATNEGTimedOut, client.ServerIP, peer.ServerIP)
+			}
 		}
 
 		logging.Info(moduleName, "Disconnecting client", aurora.Cyan(client.Index))
@@ -316,10 +337,11 @@ func closeSession(moduleName string, session *NATNEGSession) {
 		reportAck = append(reportAck, 0x00, client.Index, 0x00)
 		reportAck = append(reportAck, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00)
 
-		addr, err := net.ResolveUDPAddr("udp", client.NegotiateIP)
-		common.ShouldNotError(err)
-
-		_, _ = natnegConn.WriteTo(reportAck, addr)
+		if addr, err := net.ResolveUDPAddr("udp", client.NegotiateIP); err != nil {
+			logging.Error(moduleName, "Invalid client address:", err)
+		} else {
+			_, _ = natnegConn.WriteTo(reportAck, addr)
+		}
 	}
 
 	logging.Info(moduleName, "Deleted session")

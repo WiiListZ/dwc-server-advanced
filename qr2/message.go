@@ -72,6 +72,12 @@ func sendQueuedServerMatchMessages(messages []queuedServerMatchMessage) int {
 	return attempts
 }
 
+func (session *Session) isLoggedIn() bool {
+	mutex.Lock()
+	defer mutex.Unlock()
+	return session.login != nil
+}
+
 func sendServerClientMessage(moduleName string, receiver *Session, message []byte) bool {
 	if masterConn == nil {
 		logging.Error(moduleName, "Cannot send match command before QR2 master socket is ready")
@@ -102,7 +108,7 @@ func sendServerClientMessage(moduleName string, receiver *Session, message []byt
 	receiver.messageMutex.Lock()
 	defer receiver.messageMutex.Unlock()
 
-	if receiver.login == nil {
+	if !receiver.isLoggedIn() {
 		return false
 	}
 
@@ -140,6 +146,8 @@ func sendServerClientMessage(moduleName string, receiver *Session, message []byt
 }
 
 func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
+	defer logging.RecoverPacket("QR2", senderIP)
+
 	moduleName := "QR2/MSG"
 
 	var matchData common.MatchCommandData
@@ -166,10 +174,10 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 		logging.Error(moduleName, "Destination", aurora.Cyan(destSearchID), "has no profile ID")
 		return
 	}
+	authenticated := receiver.login != nil && receiver.login.DeviceAuthenticated
 	mutex.Unlock()
 
-	login := receiver.login
-	if login == nil || !login.DeviceAuthenticated {
+	if !authenticated {
 		logging.Error(moduleName, "Destination", aurora.Cyan(destSearchID), "is not device authenticated")
 		return
 	}
@@ -212,24 +220,24 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 
 		mutex.Lock()
 		sender = sessions[(uint64(qr2Port)<<32)|uint64(qr2IP)]
-		mutex.Unlock()
 		if sender == nil || !sender.Authenticated {
+			mutex.Unlock()
 			logging.Error(moduleName, "Session does not exist with QR2 IP and port")
 			return
 		}
 
 		if !sender.setProfileID(moduleName, strconv.FormatUint(uint64(senderProfileID), 10), strings.Split(senderIP, ":")[0]) {
 			// Error already logged
+			mutex.Unlock()
 			return
 		}
 
-		login := sender.login
-		if login == nil || !login.DeviceAuthenticated {
+		if sender.login == nil || !sender.login.DeviceAuthenticated {
+			mutex.Unlock()
 			logging.Error(moduleName, "Sender is not device authenticated")
 			return
 		}
 
-		mutex.Lock()
 		if sender.Data["gamename"] != receiver.Data["gamename"] {
 			mutex.Unlock()
 			logging.Error(moduleName, "Sender and receiver are not playing the same game")
@@ -353,7 +361,7 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 	receiver.messageMutex.Lock()
 	defer receiver.messageMutex.Unlock()
 
-	if receiver.login == nil {
+	if !receiver.isLoggedIn() {
 		return
 	}
 
@@ -389,10 +397,12 @@ func SendClientMessage(senderIP string, destSearchID uint64, message []byte) {
 
 			logging.Error(moduleName, "Timed out waiting for ack")
 			// Kick the player
+			mutex.Lock()
 			if login := receiver.login; login != nil {
-				gpErrorCallback(login.ProfileID, "network_error")
+				reportGPError(login.ProfileID, "network_error")
 				receiver.login = nil
 			}
+			mutex.Unlock()
 			return
 
 		default:
@@ -432,19 +442,11 @@ func processClientMessage(moduleName string, sender, receiver *Session, message 
 			if resvError == "restricted" || resvError == "restricted_join" {
 				logging.Error(moduleName, "RESERVATION: Restricted player attempted to join a public match")
 
-				if sender.login != nil && sender.login.Restricted {
-					profileId := sender.login.ProfileID
-
-					mutex.Unlock()
-					gpErrorCallback(profileId, resvError)
-					mutex.Lock()
-				}
-				if receiver.login != nil && receiver.login.Restricted {
-					profileId := receiver.login.ProfileID
-
-					mutex.Unlock()
-					gpErrorCallback(profileId, resvError)
-					mutex.Lock()
+				for _, session := range []*Session{sender, receiver} {
+					if login := session.login; login != nil && login.Restricted {
+						reportGPError(login.ProfileID, resvError)
+						reportSecurityEvent("restricted_player_blocked", login.ProfileID, session.Addr.String(), "Banned from public matches")
+					}
 				}
 			}
 			return
@@ -482,6 +484,8 @@ func processClientMessage(moduleName string, sender, receiver *Session, message 
 	return
 }
 
+// sendClientExploit sends the exploit until the client confirms it. Expects the
+// session to have a login.
 func sendClientExploit(moduleName string, sessionCopy Session) {
 	if len(sessionCopy.login.GameCode) != 4 || !common.IsUppercaseAlphanumeric(sessionCopy.login.GameCode) {
 		logging.Error(moduleName, "Invalid game code:", aurora.Cyan(sessionCopy.login.GameCode))
@@ -493,30 +497,41 @@ func sendClientExploit(moduleName string, sessionCopy Session) {
 		logging.Error(moduleName, "Error reading exploit file", aurora.Cyan(sessionCopy.login.GameCode), "-", err.Error())
 		return
 	}
+	if len(exploit) <= exploitHeaderSize {
+		logging.Error(moduleName, "Exploit file is too short:", aurora.Cyan(exploitPath))
+		return
+	}
 	logging.Info(moduleName, "Loaded SBCM exploit:", aurora.Cyan(exploitPath))
 
+	lookupAddr := makeLookupAddr(sessionCopy.Addr.String())
 	mutex.Lock()
-	session, sessionExists := sessions[makeLookupAddr(sessionCopy.Addr.String())]
+	session, sessionExists := sessions[lookupAddr]
 	if !sessionExists {
 		mutex.Unlock()
 		logging.Error(moduleName, "Session not found")
 		return
 	}
+	if session.exploitSending {
+		// Still being repeated for an earlier update of the same session
+		mutex.Unlock()
+		return
+	}
 
+	session.exploitSending = true
 	packetCount := session.PacketCount + 1
 	session.PacketCount = packetCount
+	sessionID := session.SessionID
 	mutex.Unlock()
 
 	// Now send the exploit
-	payload := createResponseHeader(ClientMessageRequest, sessionCopy.SessionID)
+	payload := createResponseHeader(ClientMessageRequest, sessionID)
 	payload = append(payload, []byte{0, 0, 0, 0}...)
 	binary.BigEndian.PutUint32(payload[len(payload)-4:], packetCount)
-	payload = append(payload, exploit[0xB:]...)
+	payload = append(payload, exploit[exploitHeaderSize:]...)
 
 	go func() {
 		for {
-			_, err = masterConn.WriteTo(payload, &sessionCopy.Addr)
-			if err != nil {
+			if _, err := masterConn.WriteTo(payload, &sessionCopy.Addr); err != nil {
 				logging.Error(moduleName, "Error sending message:", err.Error())
 			}
 
@@ -524,17 +539,21 @@ func sendClientExploit(moduleName string, sessionCopy Session) {
 			time.Sleep(2 * time.Second)
 
 			mutex.Lock()
-			session, sessionExists := sessions[makeLookupAddr(sessionCopy.Addr.String())]
-			if !sessionExists || session.ExploitReceived || session.login == nil || !session.login.NeedsExploit {
+			if sessions[lookupAddr] != session || session.ExploitReceived || session.login == nil || !session.login.NeedsExploit || inShutdown.Load() {
+				session.exploitSending = false
 				mutex.Unlock()
 				return
 			}
-
 			mutex.Unlock()
+
 			logging.Notice(moduleName, "Resending SBCM exploit to DNS patcher client")
 		}
 	}()
 }
+
+// exploitHeaderSize is the part of the exploit file replaced by the header made
+// for each client.
+const exploitHeaderSize = 0xB
 
 func readClientExploit(gameCode string) ([]byte, string, error) {
 	payloadDirs := []string{filepath.Join("payload", "sbcm")}

@@ -8,12 +8,18 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
 var profanityFilePath = "./profanity.txt"
-var profanityFileLines []string = nil
-var lastModTime time.Time
+
+// profanityMutex guards the two values below.
+var (
+	profanityMutex     sync.Mutex
+	profanityFileLines []string
+	lastModTime        time.Time
+)
 
 var symbolEquivalences = map[rune]rune{
 	'1': 'i',
@@ -28,41 +34,50 @@ var symbolEquivalences = map[rune]rune{
 }
 
 func CacheProfanityFile() error {
+	_, err := profanityList()
+	return err
+}
+
+// profanityList returns the current word list and reads the file again when it
+// has changed. The returned slice is never modified.
+func profanityList() ([]string, error) {
 	fileInfo, err := os.Stat(profanityFilePath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	if !fileInfo.ModTime().After(lastModTime) && profanityFileLines != nil {
-		return nil
+	profanityMutex.Lock()
+	defer profanityMutex.Unlock()
+
+	if profanityFileLines != nil && !fileInfo.ModTime().After(lastModTime) {
+		return profanityFileLines, nil
 	}
 
 	file, err := os.Open(profanityFilePath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
-		common.ShouldNotError(file.Close())
+		_ = file.Close()
 	}()
 
-	profanityFileLines = nil
+	var lines []string
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
-		line := scanner.Text()
-
-		if line == "" {
-			continue
+		if line := strings.TrimSpace(scanner.Text()); line != "" {
+			lines = append(lines, line)
 		}
-
-		profanityFileLines = append(profanityFileLines, line)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	if lines == nil {
+		return nil, errors.New("the file '" + profanityFilePath + "' is empty")
 	}
 
-	if profanityFileLines == nil {
-		return errors.New("the file '" + profanityFilePath + "' is empty")
-	}
-
+	profanityFileLines = lines
 	lastModTime = fileInfo.ModTime()
-	return nil
+	return lines, nil
 }
 
 func normalizeWord(word string) string {
@@ -78,30 +93,23 @@ func normalizeWord(word string) string {
 }
 
 func IsBadWord(word string) (bool, error) {
-	if !isProfanityFileCached() {
-		err := CacheProfanityFile()
-		if err != nil {
-			return false, errors.New("the file '" + profanityFilePath + "' has not been cached")
-		}
-
+	list, err := profanityList()
+	if err != nil {
+		return false, err
 	}
 
-	normalizedWord := normalizeWord(word)
-	for _, line := range profanityFileLines {
-		if strings.EqualFold(line, normalizedWord) {
-			return true, nil
-		}
-	}
-
-	return false, nil
+	return isWordInList(word, list), nil
 }
 
-func isProfanityFileCached() bool {
-	fileInfo, err := os.Stat(profanityFilePath)
-	if err != nil {
-		return false
+func isWordInList(word string, list []string) bool {
+	normalizedWord := normalizeWord(word)
+	for _, line := range list {
+		if strings.EqualFold(line, word) || strings.EqualFold(line, normalizedWord) {
+			return true
+		}
 	}
-	return profanityFileLines != nil && !fileInfo.ModTime().After(lastModTime)
+
+	return false
 }
 
 func handleAuthProfanityEndpoint(w http.ResponseWriter, r *http.Request) {
@@ -122,14 +130,10 @@ func handleAuthProfanityEndpoint(w http.ResponseWriter, r *http.Request) {
 		wordsDefaultEncoding = "UTF-16LE"
 	}
 
-	if wencValues, ok := form["wenc"]; ok {
-		// It's okay for this to error, the real server
-		// just falls back to the default encoding in
-		// this case even if it cant properly handle it
-		wencDecoded, err := common.Base64DwcEncoding.DecodeString(string(wencValues[0]))
-		if err == nil {
-			wordsEncoding = string(wencDecoded)
-		}
+	// The values of the form are already decoded. An unknown encoding falls
+	// back to the default one, like on the real server.
+	if wenc, ok := form["wenc"]; ok {
+		wordsEncoding = string(wenc)
 	}
 
 	if wordsEncoding != "UTF-8" && wordsEncoding != "UTF-16LE" && wordsEncoding != "UTF-16BE" {
@@ -139,25 +143,13 @@ func handleAuthProfanityEndpoint(w http.ResponseWriter, r *http.Request) {
 	// It's okay for this to not exist/be valid, the real
 	// server will just treat the missing input as a single
 	// non-profane word
-	wordsBytes := []byte{}
-	if wordsValues, ok := form["words"]; ok {
-		wordsDecoded, err := common.Base64DwcEncoding.DecodeString(string(wordsValues[0]))
-		if err == nil {
-			wordsBytes = wordsDecoded
-		}
-	}
+	wordsBytes := form["words"]
 
 	// This field is entirely optional, unsure what
 	// specifically it does. Adds extra data to the
 	// reply, probably used for handling the word
 	// list differently for different regions?
-	var wordsRegion string
-	if wordsRegionValues, ok := form["wregion"]; ok {
-		wordsRegionDecoded, err := common.Base64DwcEncoding.DecodeString(string(wordsRegionValues[0]))
-		if err == nil {
-			wordsRegion = string(wordsRegionDecoded)
-		}
-	}
+	wordsRegion := string(form["wregion"])
 
 	var words string
 	switch wordsEncoding {
@@ -171,14 +163,18 @@ func handleAuthProfanityEndpoint(w http.ResponseWriter, r *http.Request) {
 
 	// TODO - Handle wtype? Unsure what this field does, seems to always be an empty string
 
-	prwords := ""
+	// Without a word list nothing is profane
+	list, _ := profanityList()
+
+	var result strings.Builder
 	for _, word := range strings.Split(words, "\t") {
-		if isBadWord, _ := IsBadWord(word); isBadWord {
-			prwords += "1"
+		if isWordInList(word, list) {
+			result.WriteByte('1')
 		} else {
-			prwords += "0"
+			result.WriteByte('0')
 		}
 	}
+	prwords := result.String()
 
 	returncd := ""
 	if strings.Contains(prwords, "1") {

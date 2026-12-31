@@ -1,12 +1,16 @@
 package api
 
 import (
+	"crypto/sha256"
 	"dwc-server-advanced/common"
 	"dwc-server-advanced/database"
 	"embed"
+	"encoding/base64"
 	"html"
 	"io/fs"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 	"unicode"
 )
@@ -64,11 +68,17 @@ func HandleRoot(w http.ResponseWriter, r *http.Request) {
 	serveHTMLPage(w, r, "/", publicHTML)
 }
 
-// HandlePanel serves /panel/<section>. Sections the account cannot open, and
-// unknown sections, answer with a plain 404 as if the page did not exist.
+// HandlePanel serves /panel/<section>. Visitors who are not logged in are sent
+// to the login page and come back afterwards. Sections the account cannot
+// open, and unknown sections, answer with a plain 404 as if the page did not
+// exist.
 func HandlePanel(w http.ResponseWriter, r *http.Request) {
 	account, ok := currentPanelAccount(r)
-	if !ok || account.Role == "player" {
+	if !ok {
+		http.Redirect(w, r, loginURL(r.URL.Path), http.StatusSeeOther)
+		return
+	}
+	if account.Role == "player" {
 		http.NotFound(w, r)
 		return
 	}
@@ -114,11 +124,16 @@ func panelSectionAllowed(account database.PanelAccount, section string) bool {
 
 func HandleSettings(w http.ResponseWriter, r *http.Request) {
 	if _, ok := currentPanelAccount(r); !ok {
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		http.Redirect(w, r, loginURL("/settings"), http.StatusSeeOther)
 		return
 	}
 
 	serveHTMLPage(w, r, "/settings", settingsHTML)
+}
+
+// loginURL is the login page that leads to the given path.
+func loginURL(next string) string {
+	return "/login?next=" + url.QueryEscape(next)
 }
 
 func HandleLogin(w http.ResponseWriter, r *http.Request) {
@@ -141,20 +156,63 @@ func serveHTMLPage(w http.ResponseWriter, r *http.Request, basePath string, html
 }
 
 func writeHTMLPage(w http.ResponseWriter, r *http.Request, html string) {
+	writeHTMLPageStatus(w, r, html, http.StatusOK)
+}
+
+func writeHTMLPageStatus(w http.ResponseWriter, r *http.Request, html string, status int) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
+	setHTMLHeaders(w, contentSecurityPolicy(html, "'self'"))
+	w.WriteHeader(status)
 
 	if r.Method == http.MethodHead {
 		return
 	}
 
 	_, _ = w.Write([]byte(renderHTMLPage(html)))
+}
+
+var inlineScript = regexp.MustCompile(`(?s)<script>(.*?)</script>`)
+
+// htmlNewlines does what browsers do to a page before they hash its scripts.
+var htmlNewlines = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
+func setHTMLHeaders(w http.ResponseWriter, policy string) {
+	header := w.Header()
+	header.Set("Content-Type", "text/html; charset=utf-8")
+	header.Set("Cache-Control", "no-store")
+	header.Set("X-Content-Type-Options", "nosniff")
+	header.Set("X-Frame-Options", "DENY")
+	header.Set("Referrer-Policy", "same-origin")
+	header.Set("Content-Security-Policy", policy)
+}
+
+// contentSecurityPolicy only lets a page run the scripts it was built with,
+// and connect to the given addresses.
+func contentSecurityPolicy(pageHTML string, connect string) string {
+	scripts := "'self'"
+	for _, match := range inlineScript.FindAllStringSubmatch(pageHTML, -1) {
+		sum := sha256.Sum256([]byte(htmlNewlines.Replace(match[1])))
+		scripts += " 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+	}
+
+	return strings.Join([]string{
+		"default-src 'self'",
+		"script-src " + scripts,
+		// Charts, dialogs and the code editor set their styles from scripts
+		"style-src 'self' 'unsafe-inline'",
+		"img-src 'self' data: blob:",
+		"font-src 'self' data:",
+		"connect-src " + connect,
+		"object-src 'none'",
+		"base-uri 'none'",
+		"form-action 'self'",
+		"frame-ancestors 'none'",
+	}, "; ")
 }
 
 func renderHTMLPage(pageHTML string) string {

@@ -26,6 +26,7 @@ func restartForUpdate() {
 	time.Sleep(300 * time.Millisecond)
 	logging.Notice("FRONTEND", "Restarting to load the updated server")
 
+	expectBackendExit()
 	if rpcClient != nil {
 		// The backend exits without replying, so the error is expected.
 		_ = rpcClient.Call("RPCPacket.Shutdown", "", nil)

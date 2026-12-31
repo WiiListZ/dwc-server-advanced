@@ -36,3 +36,10 @@ export const MKW_CUPS = [
   { name: "Leaf", courses: [21, 30, 29, 17] },
   { name: "Lightning", courses: [24, 22, 19, 28] },
 ]
+
+/** The kind of a Mario Kart Wii room: "vs" is VS, "vs_951" is VS in region 951. */
+export function roomKindLabel(rk: string) {
+  const match = /^(vs|bt)(?:_(\d+))?$/.exec(rk)
+  if (!match) return rk
+  return [match[1] === "vs" ? "VS" : "Battle", match[2]].filter(Boolean).join(" ")
+}

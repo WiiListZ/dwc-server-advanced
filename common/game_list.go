@@ -31,8 +31,8 @@ var (
 func GetGameInfoByID(gameId int) *GameInfo {
 	ReadGameList()
 
-	mutex.Lock()
-	defer mutex.Unlock()
+	mutex.RLock()
+	defer mutex.RUnlock()
 
 	if index, ok := gameListIDLookup[gameId]; ok && index < len(gameList) {
 		return &gameList[index]
@@ -44,8 +44,8 @@ func GetGameInfoByID(gameId int) *GameInfo {
 func GetGameInfoByName(name string) *GameInfo {
 	ReadGameList()
 
-	mutex.Lock()
-	defer mutex.Unlock()
+	mutex.RLock()
+	defer mutex.RUnlock()
 
 	if index, ok := gameListNameLookup[name]; ok && index < len(gameList) {
 		return &gameList[index]
@@ -79,6 +79,13 @@ func GetGameIDOrPanic(name string) int {
 var embeddedGameList []byte
 
 func ReadGameList() {
+	mutex.RLock()
+	loaded := readGameList
+	mutex.RUnlock()
+	if loaded {
+		return
+	}
+
 	mutex.Lock()
 	defer mutex.Unlock()
 
@@ -182,8 +189,8 @@ type GameListEntry struct {
 func ListGames() []GameListEntry {
 	ReadGameList()
 
-	mutex.Lock()
-	defer mutex.Unlock()
+	mutex.RLock()
+	defer mutex.RUnlock()
 
 	games := make([]GameListEntry, 0, len(gameList))
 	for _, game := range gameList {

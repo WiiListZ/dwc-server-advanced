@@ -1,18 +1,21 @@
-import { ArrowLeft, ArrowRight, Check, CircleCheck, CircleX, Container, Database, FolderOpen, KeyRound, Network, RefreshCw, Rocket, ShieldCheck, Sparkles } from "lucide-react"
-import { useEffect, useState } from "react"
+import { CircleCheck, CircleX, Info, TriangleAlert } from "lucide-react"
+import { useEffect, useRef, useState } from "react"
 
 import { LogoIcon } from "@/components/brand"
 import { ModeToggle } from "@/components/mode-toggle"
 import { SettingsFields } from "@/components/settings-form"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
+import { Card, CardContent, CardHeader } from "@/components/ui/card"
+import { Field, FieldContent, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Separator } from "@/components/ui/separator"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Spinner } from "@/components/ui/spinner"
+import { Stepper, StepperContent, StepperIndicator, StepperItem, StepperList, StepperSeparator, StepperTitle, StepperTrigger } from "@/components/ui/stepper"
+import { useIsMobile } from "@/hooks/use-mobile"
 import { errorMessage } from "@/lib/api"
+import { PASSWORD_HINT, passwordProblem, USERNAME_HINT, usernameProblem } from "@/lib/credentials"
 import type { ServerSettings } from "@/lib/server-settings"
 import { cn } from "@/lib/utils"
 
@@ -36,17 +39,21 @@ type DockerDatabase = { databaseAddress: string; databaseName: string; username:
 type SetupState = { version: string; defaults: ServerSettings; addresses: string[]; port: string; dataDir: string; dataDirFixed: boolean; docker: DockerStatus }
 
 const STEPS = [
-  { id: "welcome", label: "Welcome", icon: Sparkles },
-  { id: "folder", label: "Folder", icon: FolderOpen },
-  { id: "database", label: "Database", icon: Database },
-  { id: "network", label: "Network", icon: Network },
-  { id: "rules", label: "Rules", icon: ShieldCheck },
-  { id: "owner", label: "Owner", icon: KeyRound },
-  { id: "finish", label: "Finish", icon: Rocket },
+  { id: "welcome", label: "Welcome", title: "Set up your server", description: "Name your server. The setup then prepares the database and creates your account. You can change every setting later in the panel." },
+  { id: "folder", label: "Folder", title: "Server folder", description: "Where the server keeps its settings, certificates, payload, and logs. The folder is created if it does not exist." },
+  { id: "database", label: "Database", title: "PostgreSQL database", description: "Create the database with Docker, or connect to a PostgreSQL server you already have. An empty database is set up for you." },
+  { id: "network", label: "Network", title: "Network", description: "Where the game services and the website listen." },
+  { id: "rules", label: "Rules", title: "Clients, moderation, and updates", description: "Good defaults are already chosen. Change them if you need to." },
+  { id: "owner", label: "Owner", title: "Owner account", description: "The owner has every right and manages the other accounts." },
+  { id: "finish", label: "Finish", title: "Ready to start", description: "Check your choices. You can change them later in the panel, under Server." },
 ] as const
 
+type StepId = (typeof STEPS)[number]["id"]
+
 export function SetupPage() {
+  const mobile = useIsMobile()
   const [step, setStep] = useState(0)
+  const heading = useRef<HTMLHeadingElement>(null)
   const [settings, setSettings] = useState<ServerSettings | null>(null)
   const [meta, setMeta] = useState<Omit<SetupState, "defaults"> | null>(null)
   const [folder, setFolder] = useState("")
@@ -62,7 +69,7 @@ export function SetupPage() {
   const [owner, setOwner] = useState({ username: "", password: "", confirm: "" })
   const [finishing, setFinishing] = useState(false)
   const [finishError, setFinishError] = useState("")
-  const [done, setDone] = useState<{ url: string; ready: boolean } | null>(null)
+  const [done, setDone] = useState<{ url: string; state: "starting" | "ready" | "slow" } | null>(null)
 
   useEffect(() => {
     if (!token) return
@@ -78,13 +85,15 @@ export function SetupPage() {
 
   async function checkFolder() {
     setCheckingFolder(true)
+    let status: FolderStatus
     try {
-      setFolderStatus(await setupApi<FolderStatus>("/api/setup/folder", { path: folder, create: true }))
+      status = await setupApi<FolderStatus>("/api/setup/folder", { path: folder, create: true })
     } catch (error) {
-      setFolderStatus({ path: folder, exists: false, writable: false, hasConfig: false, entries: 0, error: errorMessage(error) })
-    } finally {
-      setCheckingFolder(false)
+      status = { path: folder, exists: false, writable: false, hasConfig: false, entries: 0, error: errorMessage(error) }
     }
+    setFolderStatus(status)
+    setCheckingFolder(false)
+    return status
   }
 
   async function refreshDocker() {
@@ -114,22 +123,22 @@ export function SetupPage() {
   }
 
   async function testDatabase(values = settings) {
-    if (!values) return
+    if (!values) return false
     setTesting(true)
+    let status: DbStatus
     try {
-      setDb(
-        await setupApi<DbStatus>("/api/setup/test-database", {
-          databaseAddress: values.databaseAddress,
-          databaseName: values.databaseName,
-          username: values.username,
-          password: values.password,
-        }),
-      )
+      status = await setupApi<DbStatus>("/api/setup/test-database", {
+        databaseAddress: values.databaseAddress,
+        databaseName: values.databaseName,
+        username: values.username,
+        password: values.password,
+      })
     } catch (error) {
-      setDb({ ok: false, error: errorMessage(error) })
-    } finally {
-      setTesting(false)
+      status = { ok: false, error: errorMessage(error) }
     }
+    setDb(status)
+    setTesting(false)
+    return status.ok
   }
 
   async function finish() {
@@ -144,8 +153,8 @@ export function SetupPage() {
       })
       const port = result.nasPort === "80" ? "" : `:${result.nasPort}`
       const url = `${window.location.protocol}//${window.location.hostname}${port}/login`
-      setDone({ url, ready: false })
-      waitForServer(url, (ready) => setDone({ url, ready }))
+      setDone({ url, state: "starting" })
+      waitForServer(url, (state) => setDone({ url, state }))
     } catch (error) {
       setFinishError(errorMessage(error))
     } finally {
@@ -156,19 +165,7 @@ export function SetupPage() {
   if (!token) {
     return (
       <Shell>
-        <Card className="w-full max-w-lg">
-          <CardHeader>
-            <CardTitle>Server setup</CardTitle>
-            <CardDescription>This server has not been configured yet.</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <Alert>
-              <KeyRound />
-              <AlertTitle>Open the link from the server console</AlertTitle>
-              <AlertDescription>The console that started the server printed a private link with a setup token. Open that link to continue.</AlertDescription>
-            </Alert>
-          </CardContent>
-        </Card>
+        <Notice title="Open the link from the server console" description="This server has no settings yet. When it started, it printed a private link in its console. Open that link to set it up." />
       </Shell>
     )
   }
@@ -176,20 +173,17 @@ export function SetupPage() {
   if (done) {
     return (
       <Shell>
-        <Card className="w-full max-w-lg text-center">
-          <CardHeader className="items-center">
-            {done.ready ? <CircleCheck className="mx-auto size-10 text-success" /> : <Spinner className="mx-auto size-8" />}
-            <CardTitle className="text-xl">{done.ready ? "Your server is ready" : "Starting the server…"}</CardTitle>
-            <CardDescription>{done.ready ? "Sign in with the owner account you just created." : "config.yml is saved. The game services and the website are starting."}</CardDescription>
-          </CardHeader>
-          <CardFooter className="justify-center">
-            <Button asChild disabled={!done.ready}>
-              <a href={done.url}>
-                Go to login <ArrowRight data-icon="inline-end" />
-              </a>
-            </Button>
-          </CardFooter>
-        </Card>
+        {done.state === "ready" ? (
+          <Notice title="Your server is ready" description="Sign in with the owner account to open the panel." link={done.url} />
+        ) : done.state === "slow" ? (
+          <Notice
+            title="The website does not answer yet"
+            description="Your settings are saved. Look for an error in the server console, such as a port that is already in use. Then open the sign-in page."
+            link={done.url}
+          />
+        ) : (
+          <Notice busy title="Starting the server…" description="Your settings are saved. The game services and the website are starting." />
+        )}
       </Shell>
     )
   }
@@ -197,11 +191,7 @@ export function SetupPage() {
   if (loadError) {
     return (
       <Shell>
-        <Alert variant="destructive" className="max-w-lg">
-          <CircleX />
-          <AlertTitle>Cannot start the setup</AlertTitle>
-          <AlertDescription>{loadError}</AlertDescription>
-        </Alert>
+        <Notice title="The setup could not start" description={loadError} />
       </Shell>
     )
   }
@@ -209,313 +199,389 @@ export function SetupPage() {
   if (!settings || !meta) {
     return (
       <Shell>
-        <Skeleton className="h-96 w-full max-w-3xl" />
+        <div className="grid w-full max-w-4xl gap-8 md:grid-cols-[11rem_1fr]">
+          <Skeleton className="h-10 md:h-96" />
+          <Skeleton className="h-96" />
+        </div>
       </Shell>
     )
   }
 
-  const current = STEPS[step].id
+  const current: StepId = STEPS[step].id
   const ownerNeeded = !db?.hasOwner
-  const ownerValid = !ownerNeeded || (owner.username.trim() !== "" && owner.password.length >= 8 && owner.password === owner.confirm)
-  const folderReady = !!folderStatus?.writable && folderStatus.path !== "" && !folderStatus.error
-  const canNext = current === "folder" ? folderReady : current === "database" ? !!db?.ok : current === "owner" ? ownerValid : true
+  const ownerValid = !ownerNeeded || (!usernameProblem(owner.username) && !passwordProblem(owner.password) && owner.password === owner.confirm)
+  const folderReady = isUsable(folderStatus)
+  const checking = checkingFolder || testing || dockerBusy
+  const canNext = !checking && (current === "folder" ? !!folder.trim() : current === "owner" ? ownerValid : true)
+
+  // Next runs the check of a step that was not checked yet, and stays on
+  // the step when there is something to read or to fix.
+  async function goNext() {
+    if (current === "folder" && !folderReady) {
+      const status = await checkFolder()
+      if (!isUsable(status) || status.hasConfig) return
+    }
+    if (current === "database" && !db?.ok && !(await testDatabase())) return
+    goTo(step + 1)
+  }
+
+  function goTo(index: number) {
+    setStep(index)
+    window.scrollTo({ top: 0 })
+    // The heading of the new step is read out, and Tab continues from there.
+    window.requestAnimationFrame(() => heading.current?.focus())
+  }
+
+  const summary: { step: StepId; rows: [string, string][] }[] = [
+    { step: "welcome", rows: [["Server name", settings.serverName], ["Public profiles", settings.profilesEnabled ? "On" : "Off"]] },
+    { step: "folder", rows: [["Folder", folderStatus?.path ?? folder]] },
+    { step: "database", rows: [["Database", `${settings.databaseName} on ${settings.databaseAddress}`], ["User", settings.username]] },
+    {
+      step: "network",
+      rows: [
+        ["Website", `${settings.nasAddress}:${settings.nasPort}`],
+        ["HTTPS", settings.enableHttps ? `Port ${settings.nasPortHttps}` : "Off"],
+        ["Game services", settings.gsAddress],
+      ],
+    },
+    {
+      step: "rules",
+      rows: [
+        ["Lifted bans", settings.keepRevokedBans ? "Kept as revoked" : "Deleted"],
+        ["Ban history", `${settings.banHistoryDays} days`],
+        ["Updates", settings.updatesEnabled ? "Checked automatically" : "Off"],
+      ],
+    },
+    { step: "owner", rows: [["Owner", ownerNeeded ? owner.username : "Existing account"]] },
+  ]
 
   return (
     <Shell>
-      <div className="grid w-full max-w-4xl gap-6 md:grid-cols-[200px_1fr]">
-        <ol className="flex gap-1 overflow-x-auto md:flex-col">
+      <Stepper
+        value={current}
+        onValueChange={(value) => goTo(STEPS.findIndex((s) => s.id === value))}
+        orientation={mobile ? "horizontal" : "vertical"}
+        activationMode="manual"
+        className="w-full max-w-4xl gap-6 md:gap-12"
+      >
+        <StepperList aria-label="Setup steps" className="shrink-0 md:sticky md:top-8 md:w-44 md:self-start">
           {STEPS.map((s, i) => (
-            <li key={s.id}>
-              <button
-                type="button"
-                disabled={i > step}
-                onClick={() => setStep(i)}
-                className={cn(
-                  "flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm whitespace-nowrap text-muted-foreground transition-colors",
-                  i === step && "bg-muted font-medium text-foreground",
-                  i < step && "hover:bg-muted/60",
-                )}
-              >
-                <span className={cn("flex size-6 items-center justify-center rounded-full border text-xs", i < step && "border-primary bg-primary text-primary-foreground")}>
-                  {i < step ? <Check className="size-3.5" /> : i + 1}
-                </span>
-                {s.label}
-              </button>
-            </li>
+            <StepperItem key={s.id} value={s.id} disabled={i > step || finishing} className="md:w-full md:items-start">
+              <StepperTrigger aria-label={mobile ? s.label : undefined} className="gap-3 disabled:opacity-100">
+                <StepperIndicator />
+                <StepperTitle className={cn("max-md:hidden", i > step && "text-muted-foreground")}>{s.label}</StepperTitle>
+              </StepperTrigger>
+              <StepperSeparator className="max-md:mx-1 md:my-1 md:ml-3.5 md:h-4" />
+            </StepperItem>
           ))}
-        </ol>
+        </StepperList>
 
-        <Card>
-          {current === "welcome" && (
-            <>
-              <CardHeader>
-                <CardTitle className="text-2xl">Welcome to DWC Server Advanced</CardTitle>
-                <CardDescription>
-                  Version {meta.version}. This wizard writes config.yml, prepares the database and creates the owner account. You can change every setting later from the panel.
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
+        {/* Enter goes on to the next step, like the button does. */}
+        <form
+          className="grid min-w-0 flex-1 content-start gap-6"
+          onSubmit={(event) => {
+            event.preventDefault()
+            if (current === "finish") void finish()
+            else if (canNext) void goNext()
+          }}
+        >
+          <div>
+            <p className="mb-1 text-sm text-muted-foreground md:hidden">
+              Step {step + 1} of {STEPS.length}
+            </p>
+            <h1 ref={heading} tabIndex={-1} className="text-lg font-semibold text-balance outline-none">
+              {STEPS[step].title}
+            </h1>
+            <p className="mt-1 max-w-prose text-sm leading-6 text-pretty text-muted-foreground">{STEPS[step].description}</p>
+          </div>
+          <div>
+              <StepperContent value="welcome">
                 <FieldGroup>
                   <SettingsFields section="general" value={settings} onChange={setSettings} setup />
                 </FieldGroup>
-              </CardContent>
-            </>
-          )}
+              </StepperContent>
 
-          {current === "folder" && (
-            <>
-              <CardHeader>
-                <CardTitle>Server folder</CardTitle>
-                <CardDescription>
-                  Where the server keeps its files: config.yml, certificates, payload/, logs/ and state/. The folder is created if it does not exist. You can manage its files later in Panel → Server.
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
+              <StepperContent value="folder">
                 <FieldGroup>
-                  <Field>
+                  <Field data-invalid={!!folderStatus && !folderReady}>
                     <FieldLabel htmlFor="data-dir">Folder</FieldLabel>
-                    <Input
-                      id="data-dir"
-                      className="font-mono"
-                      value={folder}
-                      disabled={meta.dataDirFixed}
-                      onChange={(e) => (setFolder(e.target.value), setFolderStatus(null))}
-                      placeholder={meta.dataDir}
-                    />
+                    <div className="flex gap-2 max-sm:flex-col">
+                      <Input
+                        id="data-dir"
+                        className="font-mono"
+                        value={folder}
+                        disabled={meta.dataDirFixed}
+                        aria-invalid={!!folderStatus && !folderReady}
+                        onChange={(e) => (setFolder(e.target.value), setFolderStatus(null))}
+                        placeholder={meta.dataDir}
+                      />
+                      <Button type="button" variant="outline" onClick={() => void checkFolder()} disabled={checkingFolder || !folder.trim()}>
+                        {checkingFolder && <Spinner />} Check folder
+                      </Button>
+                    </div>
                     <FieldDescription>
                       {meta.dataDirFixed
                         ? "Chosen with --dir or DWC_HOME when the server was started, so it cannot be changed here."
-                        : "An absolute path, or a path relative to the folder the server was started from. If you pick another folder, the server writes dwc-home.txt next to the program so it finds the folder again on the next start."}
+                        : "A full path, or a path that starts from the folder the server was started in. If you pick another folder, the server writes dwc-home.txt next to the program to find it again."}
                     </FieldDescription>
                   </Field>
-                  <div className="flex flex-wrap items-center gap-3">
-                    <Button type="button" variant="outline" onClick={() => void checkFolder()} disabled={checkingFolder || !folder.trim()}>
-                      {checkingFolder ? <Spinner /> : <FolderOpen data-icon="inline-start" />} Use this folder
-                    </Button>
-                    {folderStatus && (
-                      <span className={cn("flex items-center gap-1.5 text-sm", folderReady ? "text-success" : "text-destructive")}>
-                        {folderReady ? <CircleCheck className="size-4" /> : <CircleX className="size-4" />}
-                        {folderStatus.error ?? (folderStatus.entries ? `Ready: ${folderStatus.path} (${folderStatus.entries} item${folderStatus.entries === 1 ? "" : "s"} already inside)` : `Ready: ${folderStatus.path}`)}
-                      </span>
-                    )}
-                  </div>
+                  {folderStatus && (
+                    <Result ok={folderReady} title={folderReady ? "The folder can be used" : "The folder cannot be used"}>
+                      {folderStatus.error ?? (
+                        <>
+                          <span className="font-mono break-all">{folderStatus.path}</span>
+                          {folderStatus.entries > 0 && ` has ${folderStatus.entries} ${folderStatus.entries === 1 ? "item" : "items"} in it already.`}
+                        </>
+                      )}
+                    </Result>
+                  )}
                   {folderStatus?.hasConfig && (
                     <Alert>
-                      <CircleX />
+                      <TriangleAlert />
                       <AlertTitle>This folder already has a config.yml</AlertTitle>
-                      <AlertDescription>Finishing the setup replaces it with the settings chosen here.</AlertDescription>
+                      <AlertDescription>The setup replaces it with the settings you choose here.</AlertDescription>
                     </Alert>
                   )}
                 </FieldGroup>
-              </CardContent>
-            </>
-          )}
+              </StepperContent>
 
-          {current === "database" && (
-            <>
-              <CardHeader>
-                <CardTitle>PostgreSQL database</CardTitle>
-                <CardDescription>Let the setup create the database with Docker, or connect to a PostgreSQL server you already have. Empty databases are set up for you.</CardDescription>
-              </CardHeader>
-              <CardContent>
+              <StepperContent value="database">
                 <FieldGroup>
-                  <div className="grid gap-3 rounded-lg border p-4">
-                    <div className="flex items-start gap-3">
-                      <Container className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
-                      <div className="grid gap-1">
-                        <span className="font-medium">Create the database with Docker</span>
-                        <span className="text-sm text-muted-foreground">
-                          {docker?.available
-                            ? `Docker ${docker.version ?? ""} found. The setup writes postgres/docker-compose.yml in the server folder with a generated password, starts PostgreSQL on 127.0.0.1 and fills in the fields below. The first start downloads the PostgreSQL image and can take a few minutes.`
-                            : docker?.reason ?? "Checking Docker…"}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-3">
-                      {docker?.available ? (
-                        <Button type="button" onClick={() => void createDockerDatabase()} disabled={dockerBusy}>
-                          {dockerBusy ? <Spinner /> : <Container data-icon="inline-start" />} {dockerBusy ? "Starting PostgreSQL…" : dockerDb ? "Start it again" : "Create database"}
-                        </Button>
-                      ) : (
-                        <Button type="button" variant="outline" onClick={() => void refreshDocker()}>
-                          <RefreshCw data-icon="inline-start" /> Check again
-                        </Button>
-                      )}
-                      {dockerDb && !dockerError && (
-                        <span className="flex items-center gap-1.5 text-sm text-success">
-                          <CircleCheck className="size-4" /> {dockerDb.reused ? "Existing Docker database started" : "Docker database created"} · {dockerDb.composeFile}
-                        </span>
-                      )}
-                    </div>
-                    {dockerError && <p className="text-sm whitespace-pre-line text-destructive">{dockerError}</p>}
-                  </div>
+                  <Field orientation="horizontal" className="max-sm:flex-col max-sm:items-start">
+                    <FieldContent>
+                      <FieldTitle>Create it with Docker</FieldTitle>
+                      <FieldDescription>
+                        {docker?.available
+                          ? "Starts PostgreSQL on this machine with a generated password and fills in the fields below. The first start downloads PostgreSQL and can take a few minutes."
+                          : (docker?.reason ?? "Checking Docker…")}
+                      </FieldDescription>
+                    </FieldContent>
+                    {docker?.available ? (
+                      <Button type="button" variant="outline" onClick={() => void createDockerDatabase()} disabled={dockerBusy}>
+                        {dockerBusy && <Spinner />} {dockerBusy ? "Starting PostgreSQL…" : dockerDb ? "Start it again" : "Create database"}
+                      </Button>
+                    ) : (
+                      <Button type="button" variant="outline" onClick={() => void refreshDocker()}>
+                        Check again
+                      </Button>
+                    )}
+                  </Field>
+                  {dockerError ? (
+                    <Result ok={false} title="Docker could not do it">
+                      <span className="whitespace-pre-line">{dockerError}</span>
+                    </Result>
+                  ) : (
+                    dockerDb && (
+                      <Result ok title={dockerDb.reused ? "The Docker database that was already here is running" : "The Docker database is running"}>
+                        <span className="font-mono break-all">{dockerDb.composeFile}</span>
+                      </Result>
+                    )
+                  )}
                   <Separator />
                   <SettingsFields section="database" value={settings} onChange={(s) => (setSettings(s), setDb(null))} setup />
-                  <div className="flex flex-wrap items-center gap-3">
-                    <Button type="button" variant="outline" onClick={() => void testDatabase()} disabled={testing || dockerBusy}>
-                      {testing ? <Spinner /> : <Database data-icon="inline-start" />} Test connection
-                    </Button>
-                    {db && (
-                      <span className={cn("flex items-center gap-1.5 text-sm", db.ok ? "text-success" : "text-destructive")}>
-                        {db.ok ? <CircleCheck className="size-4" /> : <CircleX className="size-4" />}
-                        {db.ok ? (db.hasSchema ? (db.hasOwner ? "Connected. Existing server data and owner found." : "Connected. Existing tables found.") : "Connected. The tables will be created.") : db.error}
-                      </span>
-                    )}
-                  </div>
+                  <Button type="button" variant="outline" className="w-fit" onClick={() => void testDatabase()} disabled={testing || dockerBusy}>
+                    {testing && <Spinner />} Test connection
+                  </Button>
+                  {db && (
+                    <Result ok={db.ok} title={db.ok ? "Connected" : "The connection failed"}>
+                      {db.ok ? (db.hasSchema ? (db.hasOwner ? "It already has server data and an owner account. Both are kept." : "It already has server tables. They are kept.") : "It is empty. The tables are created when the server starts.") : db.error}
+                    </Result>
+                  )}
                 </FieldGroup>
-              </CardContent>
-            </>
-          )}
+              </StepperContent>
 
-          {current === "network" && (
-            <>
-              <CardHeader>
-                <CardTitle>Network</CardTitle>
-                <CardDescription>
-                  Where the game services and the website listen. This machine: {meta.addresses.join(", ") || "unknown"}. Point Nintendo's hostnames to this server (docs/HOSTNAMES.md).
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
+              <StepperContent value="network">
                 <FieldGroup>
+                  <Alert>
+                    <Info />
+                    <AlertTitle>Addresses of this machine: {meta.addresses.join(", ") || "unknown"}</AlertTitle>
+                    <AlertDescription>Consoles find the server when Nintendo&apos;s host names point to one of them. The steps are in docs/HOSTNAMES.md.</AlertDescription>
+                  </Alert>
                   <SettingsFields section="network" value={settings} onChange={setSettings} setup />
                   <Separator />
                   <SettingsFields section="https" value={settings} onChange={setSettings} setup />
                 </FieldGroup>
-              </CardContent>
-            </>
-          )}
+              </StepperContent>
 
-          {current === "rules" && (
-            <>
-              <CardHeader>
-                <CardTitle>Clients, moderation and updates</CardTitle>
-                <CardDescription>Sensible defaults are already chosen.</CardDescription>
-              </CardHeader>
-              <CardContent>
+              <StepperContent value="rules">
                 <FieldGroup>
+                  <Alert>
+                    <Info />
+                    <AlertTitle>Open Host is included</AlertTitle>
+                    <AlertDescription>
+                      Every player can let others join their matches with just a friend code. They choose who from their account settings, and you can take it away from a single player in the panel.
+                    </AlertDescription>
+                  </Alert>
                   <SettingsFields section="clients" value={settings} onChange={setSettings} setup />
                   <Separator />
                   <SettingsFields section="moderation" value={settings} onChange={setSettings} setup />
                   <Separator />
                   <SettingsFields section="updates" value={settings} onChange={setSettings} setup />
                 </FieldGroup>
-              </CardContent>
-            </>
-          )}
+              </StepperContent>
 
-          {current === "owner" && (
-            <>
-              <CardHeader>
-                <CardTitle>Owner account</CardTitle>
-                <CardDescription>
-                  {ownerNeeded ? "The owner always has every right and manages the other accounts." : "This database already has an owner account; sign in with it after the setup."}
-                </CardDescription>
-              </CardHeader>
-              {ownerNeeded && (
-                <CardContent>
+              <StepperContent value="owner">
+                {ownerNeeded ? (
                   <FieldGroup>
-                    <Field>
+                    <Field data-invalid={!!owner.username && !!usernameProblem(owner.username)}>
                       <FieldLabel htmlFor="owner-user">Username</FieldLabel>
-                      <Input id="owner-user" autoComplete="username" value={owner.username} onChange={(e) => setOwner({ ...owner, username: e.target.value })} />
+                      <Input
+                        id="owner-user"
+                        autoComplete="username"
+                        aria-invalid={!!owner.username && !!usernameProblem(owner.username)}
+                        value={owner.username}
+                        onChange={(e) => setOwner({ ...owner, username: e.target.value })}
+                      />
+                      {owner.username && usernameProblem(owner.username) ? <FieldError>{usernameProblem(owner.username)}</FieldError> : <FieldDescription>{USERNAME_HINT}</FieldDescription>}
                     </Field>
-                    <div className="grid gap-4 sm:grid-cols-2">
-                      <Field>
+                    <div className="grid gap-5 sm:grid-cols-2">
+                      <Field data-invalid={!!owner.password && !!passwordProblem(owner.password)}>
                         <FieldLabel htmlFor="owner-pass">Password</FieldLabel>
-                        <Input id="owner-pass" type="password" autoComplete="new-password" value={owner.password} onChange={(e) => setOwner({ ...owner, password: e.target.value })} />
-                        <FieldDescription>At least 8 characters.</FieldDescription>
+                        <Input
+                          id="owner-pass"
+                          type="password"
+                          autoComplete="new-password"
+                          aria-invalid={!!owner.password && !!passwordProblem(owner.password)}
+                          value={owner.password}
+                          onChange={(e) => setOwner({ ...owner, password: e.target.value })}
+                        />
+                        {owner.password && passwordProblem(owner.password) ? <FieldError>{passwordProblem(owner.password)}</FieldError> : <FieldDescription>{PASSWORD_HINT}</FieldDescription>}
                       </Field>
-                      <Field>
+                      <Field data-invalid={!!owner.confirm && owner.confirm !== owner.password}>
                         <FieldLabel htmlFor="owner-confirm">Repeat password</FieldLabel>
-                        <Input id="owner-confirm" type="password" autoComplete="new-password" value={owner.confirm} onChange={(e) => setOwner({ ...owner, confirm: e.target.value })} />
-                        {owner.confirm && owner.confirm !== owner.password && <FieldDescription className="text-destructive">Passwords do not match.</FieldDescription>}
+                        <Input
+                          id="owner-confirm"
+                          type="password"
+                          autoComplete="new-password"
+                          aria-invalid={!!owner.confirm && owner.confirm !== owner.password}
+                          value={owner.confirm}
+                          onChange={(e) => setOwner({ ...owner, confirm: e.target.value })}
+                        />
+                        {owner.confirm && owner.confirm !== owner.password && <FieldError>The passwords are different.</FieldError>}
                       </Field>
                     </div>
                   </FieldGroup>
-                </CardContent>
-              )}
-            </>
-          )}
-
-          {current === "finish" && (
-            <>
-              <CardHeader>
-                <CardTitle>Ready to start</CardTitle>
-                <CardDescription>Review the main choices. Everything can be changed later in Panel → Server.</CardDescription>
-              </CardHeader>
-              <CardContent className="grid gap-4">
-                <dl className="grid gap-2 text-sm sm:grid-cols-[180px_1fr]">
-                  {[
-                    ["Server name", settings.serverName],
-                    ["Server folder", folderStatus?.path ?? folder],
-                    ["Database", `${settings.username}@${settings.databaseAddress}/${settings.databaseName}`],
-                    ["Website", `${settings.nasAddress}:${settings.nasPort}${settings.enableHttps ? ` · HTTPS ${settings.nasPortHttps}` : ""}`],
-                    ["GameSpy", settings.gsAddress],
-                    ["Revoked bans", settings.keepRevokedBans ? `kept, visible ${settings.banHistoryDays} days` : `deleted on unban, history ${settings.banHistoryDays} days`],
-                    ["Profiles", settings.profilesEnabled ? "on" : "off"],
-                    ["Updates", settings.updatesEnabled ? settings.updatesRepository : "off"],
-                    ["Owner", ownerNeeded ? owner.username : "existing account"],
-                  ].map(([k, v]) => (
-                    <div key={k} className="contents">
-                      <dt className="text-muted-foreground">{k}</dt>
-                      <dd className="font-medium break-all">{v}</dd>
-                    </div>
-                  ))}
-                </dl>
-                {finishError && (
-                  <Alert variant="destructive">
-                    <CircleX />
-                    <AlertTitle>Setup failed</AlertTitle>
-                    <AlertDescription>{finishError}</AlertDescription>
+                ) : (
+                  <Alert>
+                    <Info />
+                    <AlertTitle>This database already has an owner</AlertTitle>
+                    <AlertDescription>Sign in with that account when the server is ready.</AlertDescription>
                   </Alert>
                 )}
-              </CardContent>
-            </>
-          )}
+              </StepperContent>
 
-          <CardFooter className="justify-between">
-            <Button type="button" variant="ghost" disabled={step === 0 || finishing} onClick={() => setStep(step - 1)}>
-              <ArrowLeft data-icon="inline-start" /> Back
-            </Button>
-            {current === "finish" ? (
-              <Button type="button" onClick={() => void finish()} disabled={finishing}>
-                {finishing ? <Spinner /> : <Rocket data-icon="inline-start" />} Save and start the server
-              </Button>
-            ) : (
-              <Button type="button" onClick={() => setStep(step + 1)} disabled={!canNext}>
-                Next <ArrowRight data-icon="inline-end" />
+              <StepperContent value="finish" className="grid gap-4">
+                <div className="divide-y rounded-lg border text-sm">
+                  {summary.map((group) => {
+                    const index = STEPS.findIndex((s) => s.id === group.step)
+                    return (
+                      <div key={group.step} className="flex items-start justify-between gap-4 p-3">
+                        <dl className="grid min-w-0 gap-x-4 gap-y-1.5 sm:grid-cols-[9rem_1fr]">
+                          {group.rows.map(([label, value]) => (
+                            <div key={label} className="contents">
+                              <dt className="text-muted-foreground">{label}</dt>
+                              <dd className="break-all max-sm:mb-1.5">{value || "Not set"}</dd>
+                            </div>
+                          ))}
+                        </dl>
+                        <Button type="button" size="sm" variant="outline" aria-label={`Change ${STEPS[index].label.toLowerCase()}`} disabled={finishing} onClick={() => goTo(index)}>
+                          Change
+                        </Button>
+                      </div>
+                    )
+                  })}
+                </div>
+                {finishError && (
+                  <Result ok={false} title="The setup could not finish">
+                    {finishError}
+                  </Result>
+                )}
+              </StepperContent>
+          </div>
+          <Separator />
+          <div className="flex items-center justify-end gap-2">
+            {step > 0 && (
+              <Button type="button" variant="outline" disabled={finishing} onClick={() => goTo(step - 1)}>
+                Back
               </Button>
             )}
-          </CardFooter>
-        </Card>
-      </div>
+            {current === "finish" ? (
+              <Button type="submit" disabled={finishing}>
+                {finishing && <Spinner />} Save and start
+              </Button>
+            ) : (
+              <Button type="submit" disabled={!canNext}>
+                {checking && <Spinner />} Next
+              </Button>
+            )}
+          </div>
+        </form>
+      </Stepper>
     </Shell>
+  )
+}
+
+/** The outcome of a check, with what the server said about it. */
+function Result({ ok, title, children }: { ok: boolean; title: string; children?: React.ReactNode }) {
+  return (
+    <Alert variant={ok ? "default" : "destructive"}>
+      {ok ? <CircleCheck /> : <CircleX />}
+      <AlertTitle>{title}</AlertTitle>
+      {children && <AlertDescription>{children}</AlertDescription>}
+    </Alert>
+  )
+}
+
+/** A page with one message, for before and after the steps. */
+function Notice({ busy, title, description, link }: { busy?: boolean; title: string; description: string; link?: string }) {
+  return (
+    <Card className="my-auto w-full max-w-md shadow-2xs [--card-spacing:--spacing(6)]" role="status">
+      <CardHeader className="mt-4 gap-4 text-center">
+        <LogoIcon className="mx-auto size-12" />
+        <div className="grid gap-1">
+          <h1 className="text-2xl font-semibold text-balance">{title}</h1>
+          <p className="text-sm text-pretty text-muted-foreground">{description}</p>
+        </div>
+      </CardHeader>
+      <CardContent className="mb-2">
+        {busy && <Spinner className="mx-auto size-6" />}
+        {link && (
+          <Button asChild className="w-full">
+            <a href={link}>Go to sign in</a>
+          </Button>
+        )}
+      </CardContent>
+    </Card>
   )
 }
 
 function Shell({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex min-h-svh flex-col bg-background">
-      <header className="flex h-14 items-center gap-2.5 border-b px-4">
+      <header className="flex h-14 items-center gap-3 border-b px-4 sm:px-6">
         <LogoIcon />
-        <span className="text-sm font-semibold">DWC Server Advanced</span>
-        <span className="text-sm text-muted-foreground">· First-run setup</span>
+        <span className="font-semibold">DWC Server Advanced</span>
         <div className="ml-auto">
           <ModeToggle />
         </div>
       </header>
-      <main className="flex flex-1 items-start justify-center p-4 py-10">{children}</main>
+      <main className="flex flex-1 justify-center px-4 py-8 sm:px-6 md:py-10">{children}</main>
     </div>
   )
 }
 
-// waitForServer polls the new website until it answers.
-function waitForServer(url: string, onChange: (ready: boolean) => void) {
+const isUsable = (status: FolderStatus | null) => !!status?.writable && status.path !== "" && !status.error
+
+// waitForServer polls the new website until it answers, for up to two minutes.
+function waitForServer(url: string, onChange: (state: "ready" | "slow") => void) {
   const started = Date.now()
   const tick = () => {
     fetch(url, { mode: "no-cors", cache: "no-store" })
-      .then(() => onChange(true))
+      .then(() => onChange("ready"))
       .catch(() => {
-        if (Date.now() - started < 120_000) window.setTimeout(tick, 1500)
+        // It keeps polling after the notice: the server may still come up.
+        if (Date.now() - started > 120_000) onChange("slow")
+        window.setTimeout(tick, 1500)
       })
   }
   window.setTimeout(tick, 2500)

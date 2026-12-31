@@ -17,18 +17,11 @@ export function LogoIcon({ className }: { className?: string }) {
   )
 }
 
-export function BrandMark({ className }: { className?: string }) {
-  return <LogoIcon className={className} />
-}
-
-export function Brand({ subtitle }: { subtitle: string }) {
+export function Brand() {
   return (
-    <a href="/" className="flex min-w-0 items-center gap-2.5">
-      <BrandMark />
-      <div className="grid min-w-0 leading-tight">
-        <span className="truncate text-sm font-semibold">{serverName()}</span>
-        <span className="truncate text-xs text-muted-foreground">{subtitle}</span>
-      </div>
+    <a href="/" className="flex min-w-0 items-center gap-2 rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none">
+      <LogoIcon className="size-7" />
+      <span className="truncate font-semibold">{serverName()}</span>
     </a>
   )
 }

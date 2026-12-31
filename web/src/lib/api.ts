@@ -82,9 +82,10 @@ export type Account = {
 export type Session = {
   authenticated: boolean
   setup_required: boolean
+  setup_code_required?: boolean
   account?: Account
   avatar_url?: string
-  features?: { profiles?: boolean }
+  features?: { profiles?: boolean; event_log?: boolean }
 }
 
 export type ProfileLink = { fc: string; username: string; avatar_url?: string }
@@ -157,15 +158,17 @@ export type Room = {
   players: Record<string, RoomPlayer>
   race?: { num: number; course: number; cc: number }
   race_end?: RaceEndStatus
+  race_end_support?: "ready" | "no_payload"
 }
 
 export type RaceEndStatus = {
   requested: string
   mode: "auto" | "native_try" | "force_disconnect" | string
   payload: number
+  waiting: number
   disconnect: number
   finished: number
-  fallback: boolean
+  ended: boolean
   results?: Record<string, string>
 }
 
@@ -184,6 +187,22 @@ export type BanRecord = {
   revoked?: string
   room_id?: string
   console_id?: number
+}
+
+export type NameFilterWord = { word: string; whole_word: boolean }
+
+export type NameFilter = {
+  enabled: boolean
+  words: NameFilterWord[]
+  allowed_names: string[]
+  duration: string
+  reason: string
+}
+
+/** What an unsaved filter would do: to the name tried and to the online players. */
+export type NameFilterPreview = {
+  word: string
+  online: { pid: number; name: string; word: string; game: string; staff: boolean }[]
 }
 
 export type LogEntry = {
@@ -212,6 +231,7 @@ export type ReportSummary = {
   moderator_reports: number
   user_reports: number
   last_reported: string
+  last_reason: string
   online: boolean
   room_id?: string
   room_type?: string

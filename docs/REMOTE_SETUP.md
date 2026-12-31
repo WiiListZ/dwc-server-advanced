@@ -188,13 +188,15 @@ The admin login is:
 http://wfc.example.com/login
 ```
 
-The first account created is the owner.
+The first account created is the owner. From another computer, `/login` also asks for the **setup code** that the server prints in its console while there is no owner.
 
-## Disabling Games
+Every player can use [Open Host](../README.md#open-host): after linking a console in **Settings**, they choose who can join their matches with just a friend code.
 
-Disabled games are stored in the `public.disabled_games` database table and managed from the moderation panel (**Games** section, `/panel`). The server rejects disabled games at the NAS login stage (so the custom error code shows on vanilla, DNS-patched, and payload-patched clients alike) and again at GPCM login as a backstop. Changes made in the panel apply immediately, without a restart. When a game is disabled (or an entry is edited), every player already online with that game is disconnected right away and sees the same error message.
+## Blocking Games
 
-Access requires the **Disable and re-enable games** right (`manage_games`). The owner always has it; moderators get it only when the owner grants it from the Accounts section.
+Blocked games are stored in the `public.disabled_games` database table and managed from the moderation panel (**Games** section, `/panel`). The server rejects blocked games at the NAS login stage (so the custom error code shows on vanilla, DNS-patched, and payload-patched clients alike) and again at GPCM login as a backstop. Changes made in the panel apply immediately, without a restart. When a game is blocked (or an entry is edited), every player already online with that game is disconnected right away and sees the same error message.
+
+Access requires the **Block and unblock games** right (`manage_games`). The owner always has it; moderators get it only when the owner grants it in **Team**.
 
 Fields:
 

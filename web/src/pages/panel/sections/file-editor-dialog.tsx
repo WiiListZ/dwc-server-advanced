@@ -1,9 +1,7 @@
-import { Download, RefreshCw, Save } from "lucide-react"
 import { Suspense, lazy, useCallback, useEffect, useState } from "react"
 import { toast } from "sonner"
 
 import { useConfirm } from "@/components/confirm"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -87,7 +85,7 @@ export function FileEditorDialog({ path, onClose, onSaved }: { path: string | nu
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 font-mono text-base">
             {path}
-            {dirty && <Badge variant="secondary">Unsaved</Badge>}
+            {dirty && <span className="font-sans text-sm font-normal text-muted-foreground">Unsaved changes</span>}
           </DialogTitle>
           <DialogDescription>
             {file ? `${file.size.toLocaleString()} bytes · modified ${relativeTime(file.modified)}` : "Loading…"}
@@ -107,23 +105,21 @@ export function FileEditorDialog({ path, onClose, onSaved }: { path: string | nu
         </div>
         <DialogFooter className="flex-wrap gap-2 sm:justify-between">
           <div className="flex gap-2">
-            <Button variant="outline" size="sm" onClick={() => path && void load(path)} disabled={saving}>
-              <RefreshCw data-icon="inline-start" /> Reload
+            <Button variant="outline" onClick={() => path && void load(path)} disabled={saving}>
+              Reload
             </Button>
             {path && (
-              <Button asChild variant="ghost" size="sm">
-                <a href={`/api/panel/server-files/download?path=${encodeURIComponent(path)}`}>
-                  <Download data-icon="inline-start" /> Download
-                </a>
+              <Button asChild variant="outline">
+                <a href={`/api/panel/server-files/download?path=${encodeURIComponent(path)}`}>Download</a>
               </Button>
             )}
           </div>
           <div className="flex gap-2">
-            <Button variant="ghost" onClick={() => void close()}>
+            <Button variant="outline" onClick={() => void close()}>
               Close
             </Button>
             <Button onClick={() => void save()} disabled={!dirty || saving}>
-              {saving ? <Spinner data-icon="inline-start" /> : <Save data-icon="inline-start" />} Save
+              {saving && <Spinner />} Save
             </Button>
           </div>
         </DialogFooter>

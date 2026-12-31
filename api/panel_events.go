@@ -1,6 +1,7 @@
 package api
 
 import (
+	"dwc-server-advanced/database"
 	"dwc-server-advanced/logging"
 	"encoding/json"
 	"fmt"
@@ -13,7 +14,16 @@ import (
 var (
 	panelEventsOnce sync.Once
 	panelEventsHub  = newPanelEventHub()
+
+	panelEventsStopOnce sync.Once
+	panelEventsStopped  = make(chan struct{})
 )
+
+// StopEventStreams ends the live connections of the open panels. Without it the
+// web server would wait for them when it shuts down.
+func StopEventStreams() {
+	panelEventsStopOnce.Do(func() { close(panelEventsStopped) })
+}
 
 type panelEventHub struct {
 	mutex   sync.Mutex
@@ -97,7 +107,7 @@ func panelUpdateAreas(eventType string) []string {
 		}
 	}
 
-	if panelEventAffectsLogs(eventType) {
+	if database.EventAffectsLogs(eventType) {
 		add("logs")
 	}
 
@@ -132,52 +142,6 @@ func panelUpdateAreas(eventType string) []string {
 	return result
 }
 
-func panelEventAffectsLogs(eventType string) bool {
-	switch eventType {
-	case "profile_created",
-		"logged_in",
-		"logged_out",
-		"received_login_info",
-		"device_authenticated",
-		"login_message_delivered",
-		"reported_bad_packet",
-		"reported_stall",
-		"gpcm_returned_error",
-		"group_created",
-		"group_deleted",
-		"group_joined",
-		"group_left",
-		"group_host_changed",
-		"natneg_succeeded",
-		"natneg_failed",
-		"profile_kicked",
-		"profile_banned",
-		"profile_unbanned",
-		"room_player_kicked",
-		"room_player_reported",
-		"login_message_created",
-		"profile_forced_room_join",
-		"matchmaking_room_created",
-		"matchmaking_room_deleted",
-		"matchmaking_room_game_end_attempted",
-		"matchmaking_room_game_end_result",
-		"matchmaking_room_game_end_fallback",
-		"profile_link_requested",
-		"profile_linked",
-		"profile_unlinked",
-		"panel_mkw_ranking_deleted",
-		"panel_mkw_profile_cleared",
-		"panel_mkw_ghost_downloaded",
-		"mkw_ghost_downloaded",
-		"mkw_ghost_uploaded",
-		"mkw_invalid_ghost_upload",
-		"panel_match_log_recorded":
-		return true
-	default:
-		return false
-	}
-}
-
 func HandlePanelEvents(w http.ResponseWriter, r *http.Request) {
 	if !allowMethod(w, r, http.MethodGet) {
 		return
@@ -191,6 +155,9 @@ func HandlePanelEvents(w http.ResponseWriter, r *http.Request) {
 		writePanelError(w, http.StatusInternalServerError, "event streaming unavailable")
 		return
 	}
+
+	// The read timeout of the server would end the stream after a few seconds
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
@@ -215,6 +182,8 @@ func HandlePanelEvents(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprint(w, ": keepalive\n\n")
 			flusher.Flush()
 		case <-r.Context().Done():
+			return
+		case <-panelEventsStopped:
 			return
 		}
 	}

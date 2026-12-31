@@ -1,11 +1,10 @@
 import type { ColumnDef } from "@tanstack/react-table"
-import { useEffect, useState } from "react"
-import { toast } from "sonner"
+import { useCallback, useEffect, useMemo, useState } from "react"
 
 import { DataTable } from "@/components/data-table"
-import { SearchInput } from "@/components/filters"
-import { PageHeading, SiteHeader } from "@/components/site-header"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { FilterSelect } from "@/components/filters"
+import { LoadError } from "@/components/load-error"
+import { PageHeading, SiteShell } from "@/components/site-header"
 import { api, errorMessage, list, type ErrorCodeEntry } from "@/lib/api"
 import { useSession } from "@/lib/hooks"
 
@@ -26,75 +25,90 @@ function matchesError(row: ErrorCodeEntry, raw: string) {
   return [row.title, row.description, row.action].some((v) => String(v || "").toLowerCase().includes(raw.toLowerCase()))
 }
 
-const columns = (actionLabel: string): ColumnDef<ErrorCodeEntry>[] => [
-  { accessorKey: "code", header: "Code", cell: ({ row }) => <span className="font-mono font-medium">{row.original.code}</span> },
+type Source = "server" | "game"
+type Row = ErrorCodeEntry & { source: Source }
+
+const SOURCES: Record<Source, string> = { server: "This server", game: "The game" }
+
+const COLUMNS: ColumnDef<Row>[] = [
+  { accessorKey: "code", header: "Code", cell: ({ row }) => <span className="font-mono font-medium whitespace-nowrap">{row.original.code}</span> },
   { accessorKey: "title", header: "Meaning", cell: ({ row }) => row.original.title || "Error" },
   {
     id: "action",
-    header: actionLabel,
+    header: "What to do",
     accessorFn: (r) => r.action || r.description,
-    cell: ({ row }) => <span className="text-muted-foreground">{row.original.action || row.original.description || "-"}</span>,
+    cell: ({ row }) => <span className="block max-w-prose text-muted-foreground">{row.original.action || row.original.description || "-"}</span>,
   },
+  { id: "source", header: "Sent by", accessorFn: (r) => SOURCES[r.source], cell: ({ row }) => <span className="whitespace-nowrap text-muted-foreground">{SOURCES[row.original.source]}</span> },
 ]
+
+/** The server lists a code once per reason; readers only need each answer once. */
+function unique(rows: ErrorCodeEntry[], source: Source): Row[] {
+  const seen = new Set<string>()
+  return rows
+    .filter((row) => {
+      const key = [row.code, row.title, row.action || row.description].join("\n")
+      return !seen.has(key) && !!seen.add(key)
+    })
+    .map((row) => ({ ...row, source }))
+}
 
 export function ErrorsPage() {
   const { session } = useSession()
-  const [query, setQuery] = useState("")
-  const [data, setData] = useState<{ custom_errors: ErrorCodeEntry[]; default_errors: ErrorCodeEntry[] }>({ custom_errors: [], default_errors: [] })
-  const [loading, setLoading] = useState(true)
+  const [query, setQuery] = useState(() => new URLSearchParams(window.location.search).get("q") ?? "")
+  const [source, setSource] = useState<Source | "all">("all")
+  const [errors, setErrors] = useState<Row[] | null>(null)
+  const [failure, setFailure] = useState("")
 
-  useEffect(() => {
-    api<typeof data>("/api/public/errors")
-      .then((body) => setData({ custom_errors: list(body?.custom_errors), default_errors: list(body?.default_errors) }))
-      .catch((error) => toast.error(errorMessage(error)))
-      .finally(() => setLoading(false))
+  const load = useCallback(() => {
+    setFailure("")
+    api<{ custom_errors: ErrorCodeEntry[]; default_errors: ErrorCodeEntry[] }>("/api/public/errors")
+      .then((body) => setErrors([...unique(list(body?.custom_errors), "server"), ...unique(list(body?.default_errors), "game")]))
+      .catch((error) => setFailure(errorMessage(error)))
   }, [])
-
-  const sections = [
-    {
-      title: "In-game custom errors",
-      description: "Messages the game may show when this service blocks, disconnects or redirects a player.",
-      rows: data.custom_errors,
-      action: "What to do",
-    },
-    {
-      title: "Game default error codes",
-      description: "Common default codes shown by the game or the Wii online system.",
-      rows: data.default_errors,
-      action: "What to try",
-    },
-  ]
+  useEffect(load, [load])
+  const rows = useMemo(() => (errors ?? []).filter((row) => source === "all" || row.source === source), [errors, source])
 
   return (
-    <div className="min-h-svh bg-background">
-      <SiteHeader session={session} page="errors" subtitle="Error code lookup" />
-      <main className="mx-auto grid max-w-6xl gap-6 px-4 py-8">
-        <PageHeading
-          eyebrow="Help"
-          title="Error codes"
-          description="Search the code shown by the game: what it means and what to try next. Try an exact code like 20100, 23404 or 22002, or a word."
-          actions={<SearchInput value={query} onChange={setQuery} placeholder="Error code or word" className="sm:w-80" />}
-        />
-        {sections.map((section) => (
-          <Card key={section.title}>
-            <CardHeader>
-              <CardTitle>{section.title}</CardTitle>
-              <CardDescription>{section.description}</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <DataTable
-                columns={columns(section.action)}
-                data={section.rows}
-                loading={loading}
-                globalFilter={query}
-                filterFn={(row) => matchesError(row, query)}
-                pageSize={25}
-                emptyTitle="No error codes"
+    <SiteShell session={session} page="errors">
+      <div className="grid gap-6">
+        <PageHeading title="Error codes" description="Enter the code your game shows to see what it means and what to try." />
+        {failure ? (
+          <LoadError title="The error codes could not be loaded" message={failure} onRetry={load} />
+        ) : (
+          <DataTable
+            noun="code"
+            columns={COLUMNS}
+            data={rows}
+            loading={!errors}
+            pageSize={25}
+            filterFn={matchesError}
+            emptyTitle="No error codes"
+            search={{ value: query, onChange: setQuery, placeholder: "A code like 20100, or a word" }}
+            filters={
+              <FilterSelect
+                label="Sent by"
+                value={source}
+                onChange={setSource}
+                options={[
+                  { value: "all", label: "All codes" },
+                  { value: "server", label: "From this server" },
+                  { value: "game", label: "From the game" },
+                ]}
               />
-            </CardContent>
-          </Card>
-        ))}
-      </main>
-    </div>
+            }
+            renderCard={(row) => (
+              <div className="grid gap-1 text-sm">
+                <span className="flex items-baseline gap-2 font-medium">
+                  <span className="font-mono">{row.code}</span>
+                  <span className="min-w-0">{row.title || "Error"}</span>
+                </span>
+                <span className="text-muted-foreground">{row.action || row.description}</span>
+              </div>
+            )}
+          />
+        )}
+      </div>
+    </SiteShell>
   )
 }

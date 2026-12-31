@@ -1,11 +1,12 @@
-import { BookOpen, ExternalLink, Image as ImageIcon } from "lucide-react"
-import { Children, isValidElement, useCallback, useEffect, useRef, useState, type ReactNode } from "react"
-import ReactMarkdown, { type Components } from "react-markdown"
-import remarkGfm from "remark-gfm"
+import { isValidElement, useCallback, useEffect, useRef, useState, type ReactNode } from "react"
+import type { Components } from "react-markdown"
 import { toast } from "sonner"
 
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { FilterSelect } from "@/components/filters"
+import { LoadError } from "@/components/load-error"
+import Markdown, { ExternalTextLink, ImageLink } from "@/components/markdown"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { api, errorMessage, list } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
@@ -40,41 +41,45 @@ function resolvePath(base: string, target: string) {
 }
 
 /** The README and docs/ of the server, readable in the panel. */
-export function ServerDocsCard() {
+export function ServerDocs() {
   const [docs, setDocs] = useState<DocInfo[] | null>(null)
   const [doc, setDoc] = useState<Doc | null>(null)
   const [pendingAnchor, setPendingAnchor] = useState("")
-  const content = useRef<HTMLDivElement>(null)
+  const [error, setError] = useState("")
+  const content = useRef<HTMLElement>(null)
+  const request = useRef(0)
 
   const open = useCallback(async (id: string, anchor = "") => {
+    const current = ++request.current
     try {
       const loaded = await api<Doc>(`/api/panel/docs?id=${encodeURIComponent(id)}`)
+      // Only the last document asked for is shown.
+      if (current !== request.current) return
       setDoc(loaded)
       setPendingAnchor(anchor)
-    } catch (error) {
-      toast.error(errorMessage(error))
+    } catch (err) {
+      toast.error(errorMessage(err))
     }
   }, [])
 
-  useEffect(() => {
-    api<DocInfo[]>("/api/panel/docs")
-      .then((list_) => {
-        const all = list(list_)
-        setDocs(all)
-        if (all.length) void open(all[0].id)
-      })
-      .catch((error) => toast.error(errorMessage(error)))
+  const loadIndex = useCallback(async () => {
+    setError("")
+    try {
+      const all = list(await api<DocInfo[]>("/api/panel/docs"))
+      setDocs(all)
+      if (all.length) void open(all[0].id)
+    } catch (err) {
+      setError(errorMessage(err))
+    }
   }, [open])
+  useEffect(() => {
+    void loadIndex()
+  }, [loadIndex])
 
   useEffect(() => {
-    const el = content.current
-    if (!el || !doc) return
-    if (!pendingAnchor) {
-      el.scrollTop = 0
-      return
-    }
-    const target = el.querySelector(`#${CSS.escape(pendingAnchor)}`)
-    if (target instanceof HTMLElement) el.scrollTop = target.offsetTop - el.offsetTop - 8
+    if (!doc || !content.current) return
+    if (pendingAnchor) content.current.querySelector(`#${CSS.escape(pendingAnchor)}`)?.scrollIntoView()
+    else window.scrollTo({ top: 0 })
   }, [doc, pendingAnchor])
 
   function followLink(href: string) {
@@ -97,7 +102,7 @@ export function ServerDocsCard() {
   const heading =
     (Tag: "h1" | "h2" | "h3" | "h4", className: string) =>
     ({ children }: { children?: ReactNode }) => (
-      <Tag id={slug(textOf(children))} className={className}>
+      <Tag id={slug(textOf(children))} className={cn("scroll-mt-20", className)}>
         {children}
       </Tag>
     )
@@ -107,99 +112,48 @@ export function ServerDocsCard() {
     h2: heading("h2", "mt-8 mb-3 border-b pb-2 text-xl font-semibold tracking-tight"),
     h3: heading("h3", "mt-6 mb-2 text-lg font-semibold"),
     h4: heading("h4", "mt-4 mb-2 font-semibold"),
-    p: ({ children }) => <p className="my-3 leading-7">{children}</p>,
-    ul: ({ children }) => <ul className="my-3 ml-6 list-disc space-y-1">{children}</ul>,
-    ol: ({ children }) => <ol className="my-3 ml-6 list-decimal space-y-1">{children}</ol>,
-    li: ({ children }) => <li className="leading-7">{children}</li>,
-    blockquote: ({ children }) => <blockquote className="my-4 border-l-2 pl-4 text-muted-foreground">{children}</blockquote>,
-    hr: () => <hr className="my-6" />,
-    table: ({ children }) => (
-      <div className="my-4 overflow-x-auto rounded-lg border">
-        <table className="w-full text-sm">{children}</table>
-      </div>
-    ),
-    th: ({ children }) => <th className="border-b bg-muted/40 px-3 py-2 text-left font-medium">{children}</th>,
-    td: ({ children }) => <td className="border-b px-3 py-2 align-top">{children}</td>,
-    pre: ({ children }) => <pre className="my-4 overflow-x-auto rounded-lg border bg-muted/40 p-3 font-mono text-xs leading-relaxed">{children}</pre>,
-    code: ({ className, children }) =>
-      className ? (
-        <code className={className}>{children}</code>
-      ) : Children.toArray(children).some((c) => typeof c === "string" && c.includes("\n")) ? (
-        <code>{children}</code>
+    a: ({ href = "", children }) =>
+      /^[a-z]+:/i.test(href) ? (
+        <ExternalTextLink href={href}>{children}</ExternalTextLink>
       ) : (
-        <code className="rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]">{children}</code>
-      ),
-    a: ({ href = "", children }) => {
-      const external = /^[a-z]+:/i.test(href)
-      return (
         <a
-          href={external ? href : `#${href.replace(/^#/, "")}`}
-          target={external ? "_blank" : undefined}
-          rel={external ? "noopener noreferrer" : undefined}
+          href={`#${href.replace(/^#/, "")}`}
           className="font-medium underline underline-offset-4"
           onClick={(e) => {
-            if (external) return
             e.preventDefault()
             followLink(href)
           }}
         >
           {children}
-          {external && <ExternalLink className="ml-0.5 inline size-3" />}
         </a>
-      )
-    },
+      ),
     // Screenshots are not built into the server; link to them on GitHub.
-    img: ({ src = "", alt = "" }) => {
-      const url = typeof src === "string" && /^[a-z]+:/i.test(src) ? src : REPOSITORY + resolvePath(doc?.path ?? "", String(src))
-      return (
-        <a href={url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-xs text-muted-foreground underline underline-offset-4">
-          <ImageIcon className="size-3" /> {alt || "Image"}
-        </a>
-      )
-    },
+    img: ({ src = "", alt = "" }) => <ImageLink href={typeof src === "string" && /^[a-z]+:/i.test(src) ? src : REPOSITORY + resolvePath(doc?.path ?? "", String(src))} alt={alt} />,
   }
 
+  if (error) return <LoadError title="The documentation could not be loaded" message={error} onRetry={() => void loadIndex()} />
+
+  if (!docs) return <Skeleton className="h-96" />
+
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <BookOpen className="size-4" /> Documentation
-        </CardTitle>
-        <CardDescription>Guides for setting up and running the server, from the version that is running now.</CardDescription>
-      </CardHeader>
-      <CardContent className="grid gap-6 md:grid-cols-[220px_1fr]">
-        <nav className="flex gap-1 overflow-x-auto md:flex-col" aria-label="Documents">
-          {!docs ? (
-            <Skeleton className="h-40" />
-          ) : (
-            docs.map((d) => (
-              <button
-                key={d.id}
-                type="button"
-                onClick={() => void open(d.id)}
-                className={cn(
-                  "rounded-lg px-3 py-2 text-left text-sm whitespace-nowrap text-muted-foreground transition-colors hover:bg-muted/60 md:whitespace-normal",
-                  doc?.id === d.id && "bg-muted font-medium text-foreground",
-                )}
-              >
-                {d.title}
-                <span className="block font-mono text-[11px] font-normal text-muted-foreground">{d.path}</span>
-              </button>
-            ))
-          )}
-        </nav>
-        <div ref={content} className="relative max-h-[75vh] min-w-0 overflow-y-auto pr-2 text-sm">
-          {!doc ? (
-            <Skeleton className="h-96" />
-          ) : (
-            <article>
-              <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={components}>
-                {doc.markdown}
-              </ReactMarkdown>
-            </article>
-          )}
-        </div>
-      </CardContent>
-    </Card>
+    <Tabs value={doc?.id ?? ""} onValueChange={(id) => void open(id)} orientation="vertical" className="grid items-start gap-6 lg:grid-cols-[13rem_minmax(0,1fr)] lg:gap-10">
+      <FilterSelect className="w-full lg:hidden" label="Guide" value={doc?.id ?? ""} onChange={(id) => void open(id)} options={docs.map((d) => ({ value: d.id, label: d.title }))} />
+      <TabsList variant="line" className="sticky top-20 w-full items-stretch max-lg:hidden" aria-label="Guides">
+        {docs.map((d) => (
+          <TabsTrigger key={d.id} value={d.id} className="h-auto min-h-9 flex-none px-3 py-1.5 text-left whitespace-normal">
+            {d.title}
+          </TabsTrigger>
+        ))}
+      </TabsList>
+      <TabsContent value={doc?.id ?? ""} className="min-w-0">
+        {!doc ? (
+          <Skeleton className="h-96" />
+        ) : (
+          <article ref={content} className="max-w-3xl">
+            <Markdown text={doc.markdown} components={components} />
+          </article>
+        )}
+      </TabsContent>
+    </Tabs>
   )
 }

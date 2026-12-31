@@ -238,7 +238,9 @@ The moderator/admin login is:
 http://127.0.0.1/login
 ```
 
-The first account created is the owner.
+The first account created is the owner. From another computer, `/login` also asks for the **setup code** that the server prints in its console while there is no owner.
+
+Every player can use [Open Host](../README.md#open-host): after linking a console in **Settings**, they choose who can join their matches with just a friend code.
 
 ## 7. Expected Logs
 

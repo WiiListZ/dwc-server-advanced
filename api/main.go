@@ -3,7 +3,9 @@ package api
 import (
 	"dwc-server-advanced/common"
 	"dwc-server-advanced/database"
+	"dwc-server-advanced/logging"
 	"net/http"
+	"strings"
 )
 
 var (
@@ -17,54 +19,40 @@ func StartServer(reload bool) {
 	config := common.GetConfig()
 
 	apiSecret = config.APISecret
+	if apiSecret == defaultAPISecret {
+		logging.Warn("API", "apiSecret still has the public example value, so /api/ban, /api/unban and /api/kick stay disabled. Set a long random secret to use them.")
+	}
 
 	// Start SQL
 	db = database.Start(config)
-	if err := db.UpdatePanelTables(); err != nil {
-		panic(err)
-	}
 	loadDisabledGames()
 	loadProfiles()
+	announceSetupCode()
 
-	db.RegisterEvents(config, []string{
-		"profile_kicked",
-		"profile_banned",
-		"profile_unbanned",
-		"login_message_created",
-		"profile_forced_room_join",
-		"matchmaking_room_created",
-		"matchmaking_room_deleted",
-		"matchmaking_room_game_end_attempted",
-		"matchmaking_room_game_end_result",
-		"matchmaking_room_game_end_fallback",
-		"profile_link_requested",
-		"profile_linked",
-		"profile_unlinked",
-		"room_player_kicked",
-		"room_player_reported",
-		"panel_mkw_ranking_deleted",
-		"panel_mkw_profile_cleared",
-		"panel_mkw_ghost_downloaded",
-		"disabled_game_added",
-		"disabled_game_updated",
-		"disabled_game_removed",
-		"server_update_scheduled",
-		"server_update_installing",
-		"server_updated",
-		"server_settings_changed",
-		"server_restart_requested",
-	})
 	startPanelEventStream()
 
-	// After RegisterEvents, so the "server updated" event reaches the database.
 	startUpdater()
+}
+
+// panelRouter adds the checks of protectPanel to every panel endpoint.
+type panelRouter struct {
+	*http.ServeMux
+}
+
+func (mux panelRouter) HandleFunc(pattern string, handler http.HandlerFunc) {
+	if strings.HasPrefix(pattern, "/api/panel/") {
+		handler = protectPanel(handler)
+	}
+	mux.ServeMux.HandleFunc(pattern, handler)
 }
 
 func Shutdown() {
 	db.Close()
 }
 
-func RegisterHandlers(mux *http.ServeMux) {
+func RegisterHandlers(router *http.ServeMux) {
+	mux := panelRouter{router}
+
 	mux.HandleFunc("/panel", HandlePanel)
 	mux.HandleFunc("/panel/", HandlePanel)
 	mux.HandleFunc("/settings", HandleSettings)
@@ -77,6 +65,7 @@ func RegisterHandlers(mux *http.ServeMux) {
 	mux.HandleFunc("/u/", HandleProfilePage)
 
 	mux.HandleFunc("/api/public/errors", HandlePublicErrors)
+	mux.HandleFunc("/api/public/game-names", HandlePublicGameNames)
 	mux.HandleFunc("/api/public/bans", HandlePublicBans)
 	mux.HandleFunc("/api/public/rooms", HandlePublicRooms)
 	mux.HandleFunc("/api/public/users", HandlePublicUsers)
@@ -113,6 +102,7 @@ func RegisterHandlers(mux *http.ServeMux) {
 	mux.HandleFunc("/api/panel/misc-rights", HandlePanelMiscRights)
 	mux.HandleFunc("/api/panel/ban", HandlePanelBan)
 	mux.HandleFunc("/api/panel/unban", HandlePanelUnban)
+	mux.HandleFunc("/api/panel/name-filter", HandlePanelNameFilter)
 	mux.HandleFunc("/api/panel/kick", HandlePanelKick)
 	mux.HandleFunc("/api/panel/login-message", HandlePanelLoginMessage)
 	mux.HandleFunc("/api/panel/join-room", HandlePanelJoinRoom)

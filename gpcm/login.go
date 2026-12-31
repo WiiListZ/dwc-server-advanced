@@ -3,6 +3,7 @@ package gpcm
 import (
 	"crypto/md5"
 	"crypto/sha1"
+	"crypto/subtle"
 	"dwc-server-advanced/common"
 	"dwc-server-advanced/database"
 	"dwc-server-advanced/logging"
@@ -62,31 +63,6 @@ var msPublicKey = []byte{
 	0xF9, 0x5B, 0x4D, 0x11, 0x04, 0x44, 0x64, 0x35, 0xC0, 0xED, 0xA4, 0x2F,
 }
 
-var commonDeviceIds = []uint32{
-	0x02000001, // Internal use
-	0x0403ac68, // Dolphin default
-
-	// Publicly shared key dumps
-	0x02023f0a,
-	0x0204cef9, // From RR
-	0x038c864b,
-	0x040e3f97,
-	0x0411bbe5,
-	0x04cb7515,
-	0x066deb49,
-	0x06bcc32d,
-	0x06d0437a,
-	0x0812f46b,
-	0x089120c8,
-	0x0a305428, // From RR
-	0x0a447b97, // From RR
-	0x0a1e97cf, // From RR
-	0x0e19d5ed,
-	0x0e31482b,
-	0x2428a8cb,
-	0x247dd10b,
-}
-
 func verifySignature(moduleName string, authToken string, signature string) (defaultKey bool, result uint32) {
 	result = 0
 	defaultKey = false
@@ -98,18 +74,10 @@ func verifySignature(moduleName string, authToken string, signature string) (def
 
 	ngId := sigBytes[0x000:0x004]
 
-	if !allowDefaultDolphinKeys {
-		// Skip authentication signature verification for common device IDs (the caller should handle this)
-		for _, defaultDeviceId := range commonDeviceIds {
-			if binary.BigEndian.Uint32(ngId) == defaultDeviceId {
-				if !allowDefaultDolphinKeys {
-					logging.Warn(moduleName, "Using default NG device ID")
-				}
-				result = defaultDeviceId
-				defaultKey = true
-				return
-			}
-		}
+	if id := binary.BigEndian.Uint32(ngId); common.IsSharedDeviceID(id) && !common.GetConfig().AllowDefaultDolphinKeys {
+		// Skip authentication signature verification for shared device IDs (the caller should handle this)
+		logging.Warn(moduleName, "Using default NG device ID")
+		return true, id
 	}
 
 	ngTimestamp := sigBytes[0x004:0x008]
@@ -175,6 +143,33 @@ func verifySignature(moduleName string, authToken string, signature string) (def
 	return
 }
 
+// rejectLogin refuses a login for a reason worth a look by a moderator.
+func (g *GameSpySession) rejectLogin(reason string, gpErr GPError) {
+	ipAddress := addressWithoutPort(g.RemoteAddr)
+	data := map[string]any{
+		"reason":       reason,
+		"ip_address":   ipAddress,
+		"game_name":    g.GameName,
+		"in_game_name": g.InGameName,
+	}
+	if g.User.ProfileId != 0 {
+		data["profile_id"] = g.User.ProfileId
+	}
+	if g.DeviceId != 0 {
+		data["ng_device_id"] = fmt.Sprintf("%08x", g.DeviceId)
+	}
+	logging.EventThrottled(ipAddress+"\x00"+reason, time.Minute, "profile_login_rejected", data)
+	g.replyError(gpErr)
+}
+
+func addressWithoutPort(address string) string {
+	host, _, found := strings.Cut(address, ":")
+	if !found {
+		return address
+	}
+	return host
+}
+
 func (g *GameSpySession) login(command common.GameSpyCommand) {
 	if g.LoggedIn {
 		logging.Error(g.ModuleName, "Attempt to login twice")
@@ -196,7 +191,7 @@ func (g *GameSpySession) login(command common.GameSpyCommand) {
 			g.replyError(ErrLoginLoginTicketExpired)
 			return
 		}
-		g.replyError(ErrLogin)
+		g.rejectLogin("The login token is not valid", ErrLogin)
 		return
 	}
 
@@ -257,7 +252,7 @@ func (g *GameSpySession) login(command common.GameSpyCommand) {
 	expectedUnitCode := common.GetExpectedUnitCode(g.GameName)
 	if (g.UnitCode != UnitCodeDS && g.UnitCode != UnitCodeWii) || (g.UnitCode != expectedUnitCode && expectedUnitCode != UnitCodeDSAndWii) {
 		logging.Error(g.ModuleName, "Incorrect unit code specified:", aurora.Cyan(g.UnitCode))
-		g.replyError(ErrLogin)
+		g.rejectLogin("The console type does not match the game", ErrLogin)
 		return
 	}
 
@@ -272,7 +267,7 @@ func (g *GameSpySession) login(command common.GameSpyCommand) {
 		if !payloadVerExists && !signatureExists {
 			if common.GetConfig().RequirePayloadFeatures {
 				logging.Warn(g.ModuleName, "Rejecting Wii client without verified payload; requirePayloadFeatures is enabled")
-				g.replyError(GPError{
+				g.rejectLogin("The client has no payload", GPError{
 					ErrorCode:   ErrLogin.ErrorCode,
 					ErrorString: "This server requires the client payload. Install the patch and reconnect.",
 					Fatal:       true,
@@ -317,8 +312,9 @@ func (g *GameSpySession) login(command common.GameSpyCommand) {
 	nasChallenge := common.NullTerminatedString(authTokenObj.Challenge[:])
 
 	response := generateResponse(g.Challenge, nasChallenge, authToken, command.OtherValues["challenge"])
-	if response != command.OtherValues["response"] {
-		g.replyError(ErrLogin)
+	if subtle.ConstantTimeCompare([]byte(response), []byte(command.OtherValues["response"])) != 1 {
+		logging.Error(g.ModuleName, "Login response mismatch")
+		g.rejectLogin("The login response is wrong", ErrLogin)
 		return
 	}
 
@@ -340,7 +336,15 @@ func (g *GameSpySession) login(command common.GameSpyCommand) {
 		cmdProfileId = uint32(cmdProfileId2)
 	}
 
-	if !g.performLoginWithDatabase(authTokenObj.UserID, common.NullTerminatedString(authTokenObj.GsbrCode[:]), cmdProfileId, defaultKey, deviceId, deviceAuth) {
+	// The first four characters are the game code used for friend codes
+	gsbrCode := common.NullTerminatedString(authTokenObj.GsbrCode[:])
+	if len(gsbrCode) < 4 {
+		logging.Error(g.ModuleName, "Invalid gsbrcd:", aurora.Cyan(gsbrCode))
+		g.rejectLogin("The login token is not valid", ErrLogin)
+		return
+	}
+
+	if !g.performLoginWithDatabase(authTokenObj.UserID, gsbrCode, cmdProfileId, defaultKey, deviceId, deviceAuth) {
 		return
 	}
 
@@ -354,7 +358,10 @@ func (g *GameSpySession) login(command common.GameSpyCommand) {
 				"ip_address": g.RemoteAddr,
 			},
 		)
+	}
 
+	if g.enforceNameFilter(g.InGameName) {
+		return
 	}
 
 	g.ModuleName = "GPCM:" + strconv.FormatInt(int64(g.User.ProfileId), 10) + "*"
@@ -364,9 +371,14 @@ func (g *GameSpySession) login(command common.GameSpyCommand) {
 	mutex.Lock()
 	otherSession, exists := sessions[g.User.ProfileId]
 	if exists {
-		otherSession.replyError(ErrForcedDisconnect)
+		if !otherSession.LoggedIn {
+			// Its connection is already gone
+			delete(sessions, g.User.ProfileId)
+		} else {
+			otherSession.replyError(ErrForcedDisconnect)
+		}
 
-		for i := 0; ; i++ {
+		for i := 0; otherSession.LoggedIn; i++ {
 			mutex.Unlock()
 			time.Sleep(300 * time.Millisecond)
 			mutex.Lock()
@@ -384,8 +396,6 @@ func (g *GameSpySession) login(command common.GameSpyCommand) {
 			}
 		}
 	}
-	sessions[g.User.ProfileId] = g
-	mutex.Unlock()
 
 	g.AuthToken = authToken
 	g.LoginTicket = common.GPCMLoginTicket{ProfileID: g.User.ProfileId}.Marshal()
@@ -396,6 +406,10 @@ func (g *GameSpySession) login(command common.GameSpyCommand) {
 
 	g.ModuleName = "GPCM:" + strconv.FormatInt(int64(g.User.ProfileId), 10)
 	g.ModuleName += "/" + common.CalcFriendCodeString(g.User.ProfileId, g.User.GsbrCode[:4])
+
+	// From here on other sessions see this one, so it must be complete
+	sessions[g.User.ProfileId] = g
+	mutex.Unlock()
 
 	// Notify QR2 of the login
 	qr2.Login(g.User.ProfileId, g.GameCode, g.InGameName, g.ConsoleFriendCode, g.User.GsbrCode[:4], g.RemoteAddr, g.NeedsExploit, g.DeviceAuthenticated, g.PayloadFeatures, g.User.Restricted, g.User.OpenHost, g.User.OpenHostMode, g.User.OpenHostList)
@@ -442,8 +456,13 @@ func (g *GameSpySession) login(command common.GameSpyCommand) {
 	})
 
 	if err := common.SendPacket(ServerName, g.ConnIndex, []byte(payload)); err != nil {
-		logging.Error("GPCM", "Failed to send login response packet")
-		panic(err)
+		logging.Error(g.ModuleName, "Failed to send login response packet:", err)
+		_ = common.CloseConnection(ServerName, g.ConnIndex)
+		return
+	}
+
+	if g.PayloadFeatures {
+		g.reportDeviceAuthenticated(command.OtherValues["wl:ver"])
 	}
 
 	logging.Event(
@@ -474,6 +493,8 @@ func (g *GameSpySession) exLogin(command common.GameSpyCommand) {
 
 	g.DeviceAuthenticated = true
 	qr2.SetDeviceAuthenticated(g.User.ProfileId)
+	qr2.SetPayloadFeatures(g.User.ProfileId)
+	g.reportDeviceAuthenticated(command.OtherValues["wl:ver"])
 
 	if targetInfo, delivered, err := DeliverPendingLoginMessage(g.User.ProfileId); err != nil {
 		logging.Error(g.ModuleName, "Failed to deliver pending login message after payload authentication:", err)
@@ -509,7 +530,7 @@ func (g *GameSpySession) verifyExLoginInfo(command common.GameSpyCommand, authTo
 	deviceId = 0
 
 	if !payloadVerExists || !checkPayloadVersion(payloadVer) {
-		g.replyError(GPError{
+		g.rejectLogin("The payload version is not supported", GPError{
 			ErrorCode:   ErrLogin.ErrorCode,
 			ErrorString: "The payload version is invalid.",
 			Fatal:       true,
@@ -519,7 +540,7 @@ func (g *GameSpySession) verifyExLoginInfo(command common.GameSpyCommand, authTo
 	}
 
 	if !signatureExists {
-		g.replyError(GPError{
+		g.rejectLogin("The login is not signed by a console", GPError{
 			ErrorCode:   ErrLogin.ErrorCode,
 			ErrorString: "Missing authentication signature.",
 			Fatal:       true,
@@ -530,7 +551,7 @@ func (g *GameSpySession) verifyExLoginInfo(command common.GameSpyCommand, authTo
 
 	defaultKey, deviceId = verifySignature(g.ModuleName, authToken, signature)
 	if deviceId == 0 {
-		g.replyError(GPError{
+		g.rejectLogin("The console signature is not valid", GPError{
 			ErrorCode:   ErrLogin.ErrorCode,
 			ErrorString: "The authentication signature is invalid.",
 			Fatal:       true,
@@ -541,30 +562,33 @@ func (g *GameSpySession) verifyExLoginInfo(command common.GameSpyCommand, authTo
 
 	g.DeviceId = deviceId
 	g.PayloadFeatures = true
-	qr2.SetPayloadFeatures(g.User.ProfileId)
+	return
+}
+
+func (g *GameSpySession) reportDeviceAuthenticated(payloadVersion string) {
 	logging.Event(
 		"device_authenticated",
 		map[string]any{
 			"profile_id":      g.User.ProfileId,
-			"ng_device_id":    g.DeviceId,
-			"payload_version": payloadVer,
+			"ng_device_id":    fmt.Sprintf("%08x", g.DeviceId),
+			"payload_version": payloadVersion,
 		},
 	)
-	return
 }
 
 func (g *GameSpySession) performLoginWithDatabase(userId uint64, gsbrCode string, profileId uint32, defaultKey bool, deviceId uint32, deviceAuth bool) bool {
-	// Get IP address without port
-	ipAddress := g.RemoteAddr
-	if strings.Contains(ipAddress, ":") {
-		ipAddress = ipAddress[:strings.Index(ipAddress, ":")]
+	ipAddress := addressWithoutPort(g.RemoteAddr)
+	user, err := db.LoginUserToGPCM(userId, gsbrCode, profileId, defaultKey, deviceId, ipAddress, g.InGameName, deviceAuth, g.ConsoleFriendCode, g.HostPlatform)
+	if err == nil || !g.LoggedIn {
+		g.User = user
+	} else {
+		// Keep the profile of the open session, closing it needs the ID
+		g.User.RestrictedDeviceId = user.RestrictedDeviceId
+		g.User.BanReason = user.BanReason
 	}
 
-	user, err := db.LoginUserToGPCM(userId, gsbrCode, profileId, defaultKey, deviceId, ipAddress, g.InGameName, deviceAuth, g.ConsoleFriendCode, g.HostPlatform)
-	g.User = user
-
 	if err != nil {
-		logging.Error(g.ModuleName, "DB error:", err)
+		logging.Error(g.ModuleName, "Login failed:", err)
 
 		switch err {
 		case database.ErrProfileIDInUse:
@@ -582,43 +606,33 @@ func (g *GameSpySession) performLoginWithDatabase(userId uint64, gsbrCode string
 				WWFCMessage: WWFCMsgProfileIDInvalid,
 			})
 		case database.ErrDeviceIDMismatch:
+			message := WWFCMsgConsoleMismatch
 			if strings.HasPrefix(g.HostPlatform, "Dolphin") {
-				g.replyError(GPError{
-					ErrorCode:   ErrLogin.ErrorCode,
-					ErrorString: "The device ID does not match the one on record.",
-					Fatal:       true,
-					WWFCMessage: WWFCMsgConsoleMismatchDolphin,
-				})
-			} else {
-				g.replyError(GPError{
-					ErrorCode:   ErrLogin.ErrorCode,
-					ErrorString: "The device ID does not match the one on record.",
-					Fatal:       true,
-					WWFCMessage: WWFCMsgConsoleMismatch,
-				})
+				message = WWFCMsgConsoleMismatchDolphin
 			}
+			g.rejectLogin("The profile belongs to another console", GPError{
+				ErrorCode:   ErrLogin.ErrorCode,
+				ErrorString: "The device ID does not match the one on record.",
+				Fatal:       true,
+				WWFCMessage: message,
+			})
 		case database.ErrProhibitedDeviceID:
+			message := WWFCMsgUnknownLoginError
 			if strings.HasPrefix(g.HostPlatform, "Dolphin") {
-				g.replyError(GPError{
-					ErrorCode:   ErrLogin.ErrorCode,
-					ErrorString: "Prohibited device ID used in signature.",
-					Fatal:       true,
-					WWFCMessage: WWFCMsgDolphinSetupRequired,
-				})
-			} else {
-				g.replyError(GPError{
-					ErrorCode:   ErrLogin.ErrorCode,
-					ErrorString: "Prohibited device ID used in signature.",
-					Fatal:       true,
-					WWFCMessage: WWFCMsgUnknownLoginError,
-				})
+				message = WWFCMsgDolphinSetupRequired
 			}
-		case database.ErrProfileBannedTOS:
-			g.replyError(GPError{
+			g.rejectLogin("The client uses publicly shared console keys", GPError{
+				ErrorCode:   ErrLogin.ErrorCode,
+				ErrorString: "Prohibited device ID used in signature.",
+				Fatal:       true,
+				WWFCMessage: message,
+			})
+		case database.ErrProfileBanned:
+			g.rejectLogin("The player is banned", GPError{
 				ErrorCode:   ErrLogin.ErrorCode,
 				ErrorString: "The profile is banned from the service. Reason: " + user.BanReason,
 				Fatal:       true,
-				WWFCMessage: WWFCMsgProfileBannedTOS,
+				WWFCMessage: WWFCMsgProfileBannedCustom,
 				Reason:      user.BanReason,
 			})
 		default:

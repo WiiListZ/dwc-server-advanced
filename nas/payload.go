@@ -49,19 +49,20 @@ func downloadStage1(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// payloadClient is shared, so connections to the payload server are reused.
+var payloadClient = &http.Client{
+	Timeout: 10 * time.Second,
+}
+
 func forwardPayloadRequest(w http.ResponseWriter, r *http.Request) {
 	moduleName := getModuleName(r)
-
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-	}
 
 	r.URL.Scheme = "http"
 	r.URL.Host = payloadServerAddress
 	r.RequestURI = ""
 	r.Host = payloadServerAddress
 
-	resp, err := client.Do(r)
+	resp, err := payloadClient.Do(r)
 	if err != nil {
 		logging.Error(moduleName, "Error forwarding payload request:", err)
 		replyHTTPError(w, http.StatusBadGateway, "502 Bad Gateway")
@@ -80,16 +81,43 @@ func forwardPayloadRequest(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(resp.StatusCode)
 
 	// Copy the response body
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		logging.Error(moduleName, "Error reading payload response body:", err)
-		replyHTTPError(w, http.StatusInternalServerError, "500 Internal Server Error")
-		return
+	if _, err = io.Copy(w, resp.Body); err != nil {
+		logging.Error(moduleName, "Error forwarding payload response body:", err)
 	}
-	_, err = w.Write(body)
+}
+
+const (
+	payloadSignatureOffset = 0x10
+	payloadSaltOffset      = 0x110
+	payloadSaltEnd         = 0x130
+
+	payloadSignatureSize = payloadSaltOffset - payloadSignatureOffset
+)
+
+func readPayloadKey() (*rsa.PrivateKey, error) {
+	data, err := os.ReadFile("payload/private-key.pem")
 	if err != nil {
-		logging.Error(moduleName, "Error writing payload response body:", err)
+		return nil, err
 	}
+
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, errors.New("payload/private-key.pem is not a PEM file")
+	}
+
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+
+	key, ok := parsed.(*rsa.PrivateKey)
+	if !ok {
+		return nil, errors.New("payload/private-key.pem is not an RSA key")
+	}
+	if key.Size() != payloadSignatureSize {
+		return nil, errors.New("payload/private-key.pem must be a 2048-bit RSA key")
+	}
+	return key, nil
 }
 
 func handlePayloadRequest(w http.ResponseWriter, r *http.Request) {
@@ -145,6 +173,10 @@ func handlePayloadRequest(w http.ResponseWriter, r *http.Request) {
 		logging.Error(moduleName, "Failed to read payload file")
 		return
 	}
+	if len(dat) < payloadSaltEnd {
+		logging.Error(moduleName, "Payload file is too short:", aurora.Cyan(game))
+		return
+	}
 
 	salt, ok := query["s"]
 	if ok {
@@ -182,43 +214,26 @@ func handlePayloadRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		dat = append(append(dat[:0x110], saltHash...), dat[0x130:]...)
+		copy(dat[payloadSaltOffset:payloadSaltEnd], saltHash)
 	}
 
 	// TODO: Cache the request for a zero salt
 
-	rsaData, err := os.ReadFile("payload/private-key.pem")
+	rsaKey, err := readPayloadKey()
 	if err != nil {
-		panic(err)
-	}
-
-	rsaBlock, _ := pem.Decode(rsaData)
-	parsedKey, err := x509.ParsePKCS8PrivateKey(rsaBlock.Bytes)
-	if err != nil {
-		panic(err)
-	}
-
-	rsaKey, ok := parsedKey.(*rsa.PrivateKey)
-	if !ok {
-		panic("Unexpected key type")
+		logging.Error(moduleName, "Cannot sign the payload:", err)
+		return
 	}
 
 	// Hash our data then sign
-	hash := sha256.New()
-	_, err = hash.Write(dat[0x110:])
+	contentsHash := sha256.Sum256(dat[payloadSaltOffset:])
+	signature, err := rsa.SignPKCS1v15(rand.Reader, rsaKey, crypto.SHA256, contentsHash[:])
 	if err != nil {
-		panic(err)
+		logging.Error(moduleName, "Cannot sign the payload:", err)
+		return
 	}
 
-	contentsHashSum := hash.Sum(nil)
-
-	reader := rand.Reader
-	signature, err := rsa.SignPKCS1v15(reader, rsaKey, crypto.SHA256, contentsHashSum)
-	if err != nil {
-		panic(err)
-	}
-
-	dat = append(append(dat[:0x10], signature...), dat[0x110:]...)
+	copy(dat[payloadSignatureOffset:payloadSaltOffset], signature)
 
 	w.Header().Set("Content-Length", strconv.Itoa(len(dat)))
 	_, err = w.Write(dat)

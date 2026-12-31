@@ -32,9 +32,6 @@ func (updateStore) SaveSchedule(schedule *updater.Schedule) error {
 }
 
 func startUpdater() {
-	if err := db.UpdateSettingsTable(); err != nil {
-		panic(err)
-	}
 	recordVersionChange()
 	updater.Start(updateStore{})
 }

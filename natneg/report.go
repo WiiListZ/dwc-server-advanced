@@ -10,8 +10,9 @@ import (
 )
 
 func (session *NATNEGSession) handleReport(conn net.PacketConn, addr net.Addr, buffer []byte, _moduleName string, version byte) {
-	if len(buffer) < 2 {
+	if len(buffer) < 9 {
 		logging.Error(_moduleName, "Invalid packet size")
+		logging.ReportMalformedPacket("NATNEG", addr.String(), "report is too short")
 		return
 	}
 
@@ -30,17 +31,20 @@ func (session *NATNEGSession) handleReport(conn net.PacketConn, addr net.Addr, b
 	moduleName := "NATNEG:" + fmt.Sprintf("%08x/", session.Cookie) + addr.String()
 	logging.Notice(moduleName, "Report from", aurora.BrightCyan(clientIndex), "result:", aurora.Cyan(result))
 
-	if client, exists := session.Clients[clientIndex]; exists {
+	// A client that is not connecting only repeats a report it already sent
+	client := session.Clients[clientIndex]
+	if client != nil && client.ConnectingIndex != clientIndex && session.Clients[client.ConnectingIndex] != nil {
 		client.Result[client.ConnectingIndex] = result
 		connecting := session.Clients[client.ConnectingIndex]
 		client.ConnectingIndex = clientIndex
 		client.ConnectAck = false
 
 		if otherResult, hasResult := connecting.Result[clientIndex]; hasResult {
-			if otherResult != 1 {
-				result = otherResult
+			outcome := qr2.NATNEGFailed
+			if result == 1 && otherResult == 1 {
+				outcome = qr2.NATNEGSucceeded
 			}
-			qr2.ProcessNATNEGReport(result, client.ServerIP, connecting.ServerIP)
+			qr2.ProcessNATNEGReport(outcome, client.ServerIP, connecting.ServerIP)
 		}
 	}
 

@@ -1,11 +1,13 @@
-import { ChevronRight, Download, File, FileText, Folder, FolderOpen, FolderPlus, HardDrive, Pencil, RefreshCw, Trash2, Upload } from "lucide-react"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { Download, Ellipsis, File, FileText, Folder, Pencil, RefreshCw, Trash2, Upload } from "lucide-react"
+import { Fragment, useCallback, useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 
 import { useConfirm } from "@/components/confirm"
+import { LoadError } from "@/components/load-error"
+import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb"
 import { Button } from "@/components/ui/button"
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { FileUpload, FileUploadDropzone, FileUploadTrigger } from "@/components/ui/file-upload"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Spinner } from "@/components/ui/spinner"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
@@ -43,26 +45,29 @@ async function uploadFiles(dir: string, files: File[], overwrite: boolean) {
 }
 
 /** File manager for the server folder (certificates, payload, game list, …). */
-export function ServerFilesCard() {
+export function ServerFiles() {
   const { confirm, prompt } = useConfirm()
   const [path, setPath] = useState("")
   const [listing, setListing] = useState<Listing | null>(null)
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState("")
   const [uploading, setUploading] = useState(false)
-  const [dragging, setDragging] = useState(false)
-  const input = useRef<HTMLInputElement>(null)
   const [editing, setEditing] = useState<string | null>(null)
 
+  const request = useRef(0)
   const load = useCallback(async (target: string) => {
+    const current = ++request.current
     setLoading(true)
     try {
       const result = await api<Listing>(`/api/panel/server-files?path=${encodeURIComponent(target)}`)
+      if (current !== request.current) return
+      setError("")
       setListing({ ...result, entries: list(result.entries) })
       setPath(result.path)
-    } catch (error) {
-      toast.error(errorMessage(error))
+    } catch (err) {
+      if (current === request.current) setError(errorMessage(err))
     } finally {
-      setLoading(false)
+      if (current === request.current) setLoading(false)
     }
   }, [])
 
@@ -89,7 +94,6 @@ export function ServerFilesCard() {
       toast.error(errorMessage(error))
     } finally {
       setUploading(false)
-      if (input.current) input.current.value = ""
     }
   }
 
@@ -132,134 +136,147 @@ export function ServerFilesCard() {
   const crumbs = path ? path.split("/") : []
 
   return (
-    <Card
-      onDragOver={(e) => {
-        // Drags inside the editor dialog bubble up here through React.
-        if (editing || !e.dataTransfer.types.includes("Files")) return
-        e.preventDefault()
-        setDragging(true)
-      }}
-      onDragLeave={() => setDragging(false)}
-      onDrop={(e) => {
-        if (editing || !e.dataTransfer.files.length) return
-        e.preventDefault()
-        setDragging(false)
-        void upload(Array.from(e.dataTransfer.files))
-      }}
-      className={cn(dragging && "ring-2 ring-ring")}
-    >
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <HardDrive className="size-4" /> Server folder
-        </CardTitle>
-        <CardDescription>
-          Files of the server{listing ? <>, in <code className="font-mono break-all">{listing.root}</code></> : null}. Put certificates, the payload/ build and game_list.tsv here. Drop files on this card to upload them.
-        </CardDescription>
-        <CardAction className="flex flex-wrap justify-end gap-2">
+    <div className="grid gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Breadcrumb>
+          <BreadcrumbList>
+            <BreadcrumbItem>
+              {crumbs.length ? (
+                <BreadcrumbLink asChild>
+                  <button type="button" onClick={() => void load("")}>
+                    Server folder
+                  </button>
+                </BreadcrumbLink>
+              ) : (
+                <BreadcrumbPage className="font-medium">Server folder</BreadcrumbPage>
+              )}
+            </BreadcrumbItem>
+            {crumbs.map((crumb, i) => (
+              <Fragment key={i}>
+                <BreadcrumbSeparator />
+                <BreadcrumbItem>
+                  {i === crumbs.length - 1 ? (
+                    <BreadcrumbPage className="font-medium">{crumb}</BreadcrumbPage>
+                  ) : (
+                    <BreadcrumbLink asChild>
+                      <button type="button" onClick={() => void load(crumbs.slice(0, i + 1).join("/"))}>
+                        {crumb}
+                      </button>
+                    </BreadcrumbLink>
+                  )}
+                </BreadcrumbItem>
+              </Fragment>
+            ))}
+          </BreadcrumbList>
+        </Breadcrumb>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="icon" aria-label="Refresh" disabled={loading} onClick={() => void load(path)}>
+            {loading ? <Spinner /> : <RefreshCw />}
+          </Button>
           {listing?.canOpenLocally && (
-            <Button variant="outline" size="sm" onClick={() => void openLocally()}>
-              <FolderOpen data-icon="inline-start" /> Open in file explorer
+            <Button variant="outline" className="max-sm:hidden" onClick={() => void openLocally()}>
+              Open in file explorer
             </Button>
           )}
-          <Button variant="ghost" size="icon-sm" aria-label="Refresh" onClick={() => void load(path)}>
-            <RefreshCw />
-          </Button>
-        </CardAction>
-      </CardHeader>
-      <CardContent className="grid gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <nav className="flex min-w-0 flex-1 flex-wrap items-center gap-0.5 text-sm" aria-label="Folder">
-            <Button variant="ghost" size="xs" onClick={() => void load("")}>
-              Server folder
-            </Button>
-            {crumbs.map((crumb, i) => (
-              <span key={i} className="flex items-center gap-0.5">
-                <ChevronRight className="size-3.5 text-muted-foreground" />
-                <Button variant="ghost" size="xs" onClick={() => void load(crumbs.slice(0, i + 1).join("/"))}>
-                  {crumb}
-                </Button>
-              </span>
-            ))}
-          </nav>
-          <input ref={input} type="file" multiple className="hidden" onChange={(e) => void upload(Array.from(e.target.files ?? []))} />
-          <Button variant="outline" size="sm" onClick={() => void createFolder()}>
-            <FolderPlus data-icon="inline-start" /> New folder
-          </Button>
-          <Button size="sm" onClick={() => input.current?.click()} disabled={uploading}>
-            {uploading ? <Spinner data-icon="inline-start" /> : <Upload data-icon="inline-start" />} Upload files
+          <Button variant="outline" onClick={() => void createFolder()}>
+            New folder
           </Button>
         </div>
+      </div>
+      {/* Never keeps files: dropped files are sent at once. */}
+      <FileUpload aria-label="Upload files" multiple value={[]} disabled={uploading} onAccept={(files) => void upload(files)}>
+        <FileUploadDropzone className="flex-row flex-wrap justify-center gap-x-3 gap-y-2 rounded-md border-input px-6 py-8">
+          {uploading ? <Spinner className="size-6" /> : <Upload className="size-6 text-muted-foreground" aria-hidden />}
+          <p className="text-sm">
+            <span className="max-sm:hidden">Drag and drop or </span>
+            <FileUploadTrigger className="rounded-sm font-medium underline-offset-4 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring">
+              <span className="sm:hidden">Choose files</span>
+              <span className="max-sm:hidden">choose files</span>
+            </FileUploadTrigger>{" "}
+            to upload
+          </p>
+        </FileUploadDropzone>
+      </FileUpload>
 
-        {loading && !listing ? (
-          <Skeleton className="h-48" />
-        ) : !listing?.entries.length ? (
-          <Empty className="border">
-            <EmptyHeader>
-              <EmptyTitle>Empty folder</EmptyTitle>
-              <EmptyDescription>Upload files or drop them here.</EmptyDescription>
-            </EmptyHeader>
-          </Empty>
+        {error && <LoadError title="The folder could not be opened" message={error} onRetry={() => void load(path)} />}
+        {!listing ? (
+          !error && <Skeleton className="h-48" />
         ) : (
           <div className="overflow-hidden rounded-lg border">
             <Table>
               <TableHeader>
-                <TableRow>
-                  <TableHead>Name</TableHead>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead className="px-3">Name</TableHead>
                   <TableHead className="hidden w-28 text-right sm:table-cell">Size</TableHead>
                   <TableHead className="hidden w-40 md:table-cell">Modified</TableHead>
-                  <TableHead className="w-32" />
+                  <TableHead className="w-12">
+                    <span className="sr-only">Actions</span>
+                  </TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {listing.entries.map((entry) => (
-                  <TableRow key={entry.name}>
-                    <TableCell className="max-w-0">
-                      {entry.dir ? (
-                        <button type="button" className="flex min-w-0 items-center gap-2 font-medium hover:underline" onClick={() => void load(join(path, entry.name))}>
-                          <Folder className="size-4 shrink-0 text-muted-foreground" />
-                          <span className="truncate">{entry.name}</span>
-                        </button>
-                      ) : entry.text ? (
-                        <button type="button" className="flex min-w-0 items-center gap-2 hover:underline" onClick={() => setEditing(join(path, entry.name))}>
-                          <FileText className="size-4 shrink-0 text-muted-foreground" />
-                          <span className="truncate">{entry.name}</span>
-                        </button>
-                      ) : (
-                        <span className="flex min-w-0 items-center gap-2">
-                          <File className="size-4 shrink-0 text-muted-foreground" />
-                          <span className="truncate">{entry.name}</span>
-                        </span>
-                      )}
-                    </TableCell>
-                    <TableCell className="hidden text-right text-muted-foreground tabular-nums sm:table-cell">{entry.dir ? "" : formatSize(entry.size)}</TableCell>
-                    <TableCell className="hidden text-muted-foreground md:table-cell">{relativeTime(entry.modified)}</TableCell>
-                    <TableCell>
-                      <div className="flex justify-end gap-1">
-                        {entry.text && (
-                          <Button variant="ghost" size="icon-sm" aria-label={`Edit ${entry.name}`} onClick={() => setEditing(join(path, entry.name))}>
-                            <Pencil />
-                          </Button>
-                        )}
-                        {!entry.dir && (
-                          <Button asChild variant="ghost" size="icon-sm" aria-label={`Download ${entry.name}`}>
-                            <a href={`/api/panel/server-files/download?path=${encodeURIComponent(join(path, entry.name))}`}>
-                              <Download />
-                            </a>
-                          </Button>
-                        )}
-                        <Button variant="ghost" size="icon-sm" aria-label={`Delete ${entry.name}`} onClick={() => void remove(entry)}>
-                          <Trash2 />
-                        </Button>
-                      </div>
+                {!listing.entries.length && (
+                  <TableRow className="hover:bg-transparent">
+                    <TableCell colSpan={4} className="h-28 text-center text-muted-foreground">
+                      This folder is empty.
                     </TableCell>
                   </TableRow>
-                ))}
+                )}
+                {listing.entries.map((entry) => {
+                  const target = join(path, entry.name)
+                  const Icon = entry.dir ? Folder : entry.text ? FileText : File
+                  const open = entry.dir ? () => void load(target) : entry.text ? () => setEditing(target) : undefined
+                  return (
+                    <TableRow key={entry.name}>
+                      <TableCell className="relative max-w-0 px-3 py-2.5">
+                        <span className="flex min-w-0 items-center gap-2.5">
+                          <Icon className="size-4 shrink-0 text-muted-foreground" />
+                          {open ? (
+                            <button type="button" className={cn("truncate rounded-sm outline-none after:absolute after:inset-0 hover:underline focus-visible:ring-2 focus-visible:ring-ring", entry.dir && "font-medium")} onClick={open}>
+                              {entry.name}
+                            </button>
+                          ) : (
+                            <span className="truncate">{entry.name}</span>
+                          )}
+                        </span>
+                      </TableCell>
+                      <TableCell className="hidden text-right text-muted-foreground tabular-nums sm:table-cell">{entry.dir ? "" : formatSize(entry.size)}</TableCell>
+                      <TableCell className="hidden text-muted-foreground md:table-cell">{relativeTime(entry.modified)}</TableCell>
+                      <TableCell className="py-1 text-right">
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button variant="ghost" size="icon-sm" aria-label={`Actions for ${entry.name}`}>
+                              <Ellipsis />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end" className="w-40">
+                            {entry.text && (
+                              <DropdownMenuItem onSelect={() => setEditing(target)}>
+                                <Pencil /> Edit
+                              </DropdownMenuItem>
+                            )}
+                            {!entry.dir && (
+                              <DropdownMenuItem asChild>
+                                <a href={`/api/panel/server-files/download?path=${encodeURIComponent(target)}`}>
+                                  <Download /> Download
+                                </a>
+                              </DropdownMenuItem>
+                            )}
+                            <DropdownMenuItem variant="destructive" onSelect={() => void remove(entry)}>
+                              <Trash2 /> Delete
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      </TableCell>
+                    </TableRow>
+                  )
+                })}
               </TableBody>
             </Table>
           </div>
         )}
-      </CardContent>
+      {listing && <p className="font-mono text-xs break-all text-muted-foreground">{listing.root}</p>}
       <FileEditorDialog path={editing} onClose={() => setEditing(null)} onSaved={() => void load(path)} />
-    </Card>
+    </div>
   )
 }

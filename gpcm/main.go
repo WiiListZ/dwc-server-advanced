@@ -67,8 +67,6 @@ var (
 	sessions            = map[uint32]*GameSpySession{}
 	sessionsByConnIndex = map[uint64]*GameSpySession{}
 	mutex               = deadlock.Mutex{}
-
-	allowDefaultDolphinKeys bool
 )
 
 func StartServer(reload bool) {
@@ -79,9 +77,7 @@ func StartServer(reload bool) {
 
 	// Start SQL
 	db = database.Start(config)
-	db.UpdateTables()
-
-	allowDefaultDolphinKeys = config.AllowDefaultDolphinKeys
+	loadNameFilter()
 
 	if reload {
 		err := loadState()
@@ -92,18 +88,6 @@ func StartServer(reload bool) {
 
 		logging.Notice("GPCM", "Loaded", aurora.Cyan(len(sessions)), "sessions")
 	}
-
-	db.RegisterEvents(config, []string{
-		"profile_created",
-		"logged_in",
-		"logged_out",
-		"received_login_info",
-		"device_authenticated",
-		"login_message_delivered",
-		"reported_bad_packet",
-		"reported_stall",
-		"gpcm_returned_error",
-	})
 }
 
 func Shutdown() {
@@ -121,6 +105,7 @@ func Shutdown() {
 func CloseConnection(index uint64) {
 	mutex.Lock()
 	session := sessionsByConnIndex[index]
+	delete(sessionsByConnIndex, index)
 	mutex.Unlock()
 
 	if session == nil {
@@ -147,7 +132,9 @@ func CloseConnection(index uint64) {
 
 	if session.LoggedIn {
 		session.LoggedIn = false
-		delete(sessions, session.User.ProfileId)
+		if sessions[session.User.ProfileId] == session {
+			delete(sessions, session.User.ProfileId)
+		}
 	}
 }
 
@@ -199,16 +186,15 @@ func HandlePacket(index uint64, data []byte) {
 		return
 	}
 
-	defer func() {
-		if r := recover(); r != nil {
-			logging.Error(session.ModuleName, "Panic:", r)
-		}
-	}()
+	defer logging.RecoverPacket("GPCM", session.RemoteAddr)
 
 	// Enforce maximum buffer size
 	length := len(session.ReadBuffer) + len(data)
 	if length > 0x4000 {
 		logging.Error(session.ModuleName, "Buffer overflow")
+		logging.ReportMalformedPacket("GPCM", session.RemoteAddr, "request is too long")
+		session.ReadBuffer = nil
+		session.replyError(ErrParse)
 		return
 	}
 
@@ -227,6 +213,7 @@ func HandlePacket(index uint64, data []byte) {
 		if session.ReadBuffer[i] == 0 {
 			logging.Error(session.ModuleName, "Null byte in packet")
 			logging.Error(session.ModuleName, "Raw data:", string(data))
+			logging.ReportMalformedPacket("GPCM", session.RemoteAddr, "null byte in request")
 			session.replyError(ErrParse)
 			session.ReadBuffer = []byte{}
 			return
@@ -242,6 +229,7 @@ func HandlePacket(index uint64, data []byte) {
 	if err != nil {
 		logging.Error(session.ModuleName, "Error parsing message:", err.Error())
 		logging.Error(session.ModuleName, "Raw data:", message)
+		logging.ReportMalformedPacket("GPCM", session.RemoteAddr, "request cannot be parsed")
 		session.replyError(ErrParse)
 		return
 	}
@@ -289,10 +277,10 @@ func HandlePacket(index uint64, data []byte) {
 			data = append(data, session.WriteBuffer[c])
 		}
 
+		session.WriteBuffer = ""
 		if err := common.SendPacket(ServerName, session.ConnIndex, data); err != nil {
 			logging.Error(session.ModuleName, "Failed to send response packet:", err)
-		} else {
-			session.WriteBuffer = ""
+			session.closeConnection()
 		}
 	}
 }

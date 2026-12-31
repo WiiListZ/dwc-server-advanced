@@ -6,6 +6,7 @@ import (
 	"dwc-server-advanced/qr2"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/logrusorgru/aurora/v3"
 )
@@ -111,6 +112,10 @@ func (g *GameSpySession) getAuthorizedFriendIndex(profileId uint32) int {
 	return -1
 }
 
+// maxFriends bounds the memory a session can use. The games themselves stop
+// at 64 friends; the rest is room for players let in by Open Host.
+const maxFriends = 4096
+
 const (
 	// addFriendMessage = "\r\n\r\n|signed|00000000000000000000000000000000"
 
@@ -150,11 +155,13 @@ func (g *GameSpySession) addFriend(command common.GameSpyCommand) {
 
 	newProfileID32 := uint32(newProfileId)
 
-	// TODO: Add a limit
 	if g.isFriendAdded(newProfileID32) {
 		// The local player explicitly added this profile, so a previous
 		// temporary Open Host entry is now a normal friend entry.
 		g.removeOpenHostFriendMarker(newProfileID32)
+	} else if len(g.FriendList) >= maxFriends {
+		logging.Warn(g.ModuleName, "Friend list is full")
+		return
 	} else {
 		g.FriendList = append(g.FriendList, newProfileID32)
 	}
@@ -190,7 +197,6 @@ func (g *GameSpySession) addFriend(command common.GameSpyCommand) {
 	}
 
 	// Friends are now mutual!
-	// TODO: Add a limit
 	appendUniqueUint32(&g.AuthFriendList, newProfileID32)
 	appendUniqueUint32(&newSession.AuthFriendList, g.User.ProfileId)
 
@@ -300,6 +306,7 @@ func (g *GameSpySession) setStatus(command common.GameSpyCommand) {
 
 	if status == "3" && g.User.Restricted {
 		logging.Warn(g.ModuleName, "Restricted user searching for public rooms")
+		g.reportRestrictedPlayer()
 		kickPlayer(g.User.ProfileId, "restricted_join")
 	}
 
@@ -353,6 +360,34 @@ func sendMessageToProfileId(msgType string, from uint32, to uint32, msg string) 
 	return false
 }
 
+// sendsExploitTo reports whether the status of g would overflow the stack of an
+// unpatched Mario Kart Wii through its locstring, which players use to crash or
+// take over the console of others.
+func (g *GameSpySession) sendsExploitTo(session *GameSpySession) bool {
+	if !session.NeedsExploit || !strings.HasPrefix(session.GameCode, "RMC") || len(g.LocString) <= 0x14 {
+		return false
+	}
+
+	logging.Warn("GPCM", "Blocked message from", aurora.Cyan(g.User.ProfileId), "to", aurora.Cyan(session.User.ProfileId), "due to a stack overflow exploit")
+	logging.EventThrottled(strconv.FormatUint(uint64(g.User.ProfileId), 10), time.Minute, "exploit_blocked", map[string]any{
+		"profile_id": g.User.ProfileId,
+		"target_id":  session.User.ProfileId,
+		"ip_address": addressWithoutPort(g.RemoteAddr),
+		"reason":     "Status text too long for an unpatched Mario Kart Wii",
+	})
+	return true
+}
+
+// reportRestrictedPlayer records that a player banned from public matches tried
+// to join one.
+func (g *GameSpySession) reportRestrictedPlayer() {
+	logging.EventThrottled(strconv.FormatUint(uint64(g.User.ProfileId), 10), time.Minute, "restricted_player_blocked", map[string]any{
+		"profile_id": g.User.ProfileId,
+		"ip_address": addressWithoutPort(g.RemoteAddr),
+		"game_name":  g.GameName,
+	})
+}
+
 func (g *GameSpySession) sendFriendStatus(profileId uint32) {
 	common.MaybeUnused(sendMessageToProfileId)
 
@@ -361,9 +396,7 @@ func (g *GameSpySession) sendFriendStatus(profileId uint32) {
 	}
 
 	if session, ok := sessions[profileId]; ok && session.LoggedIn && session.isFriendAdded(g.User.ProfileId) {
-		// Prevent players abusing a stack overflow exploit with the locstring in Mario Kart Wii
-		if session.NeedsExploit && strings.HasPrefix(session.GameCode, "RMC") && len(g.LocString) > 0x14 {
-			logging.Warn("GPCM", "Blocked message from", aurora.Cyan(g.User.ProfileId), "to", aurora.Cyan(session.User.ProfileId), "due to a stack overflow exploit")
+		if g.sendsExploitTo(session) {
 			return
 		}
 
@@ -375,8 +408,7 @@ func (g *GameSpySession) sendFriendStatus(profileId uint32) {
 func (g *GameSpySession) exchangeFriendStatus(profileId uint32) {
 	if session, ok := sessions[profileId]; ok && session.LoggedIn {
 		if session.isFriendAdded(g.User.ProfileId) && session.isFriendAuthorized(g.User.ProfileId) {
-			if session.NeedsExploit && strings.HasPrefix(session.GameCode, "RMC") && len(g.LocString) > 0x14 {
-				logging.Warn("GPCM", "Blocked message from", aurora.Cyan(g.User.ProfileId), "to", aurora.Cyan(session.User.ProfileId), "due to a stack overflow exploit")
+			if g.sendsExploitTo(session) {
 				return
 			}
 
@@ -385,8 +417,7 @@ func (g *GameSpySession) exchangeFriendStatus(profileId uint32) {
 		}
 
 		if g.isFriendAdded(profileId) && g.isFriendAuthorized(profileId) {
-			if g.NeedsExploit && strings.HasPrefix(g.GameCode, "RMC") && len(session.LocString) > 0x14 {
-				logging.Warn("GPCM", "Blocked message from", aurora.Cyan(session.User.ProfileId), "to", aurora.Cyan(g.User.ProfileId), "due to a stack overflow exploit")
+			if session.sendsExploitTo(g) {
 				return
 			}
 
@@ -459,21 +490,13 @@ func (g *GameSpySession) openHostEnabled(sendStatus bool, lock bool) {
 	}
 }
 
-func (g *GameSpySession) openHostDisabled() {
-	g.openHostDisabledLocked(true)
-}
-
 // openHostDisabledLocked drops auto-authorized friend ties that are no longer
 // warranted under g's current Open Host mode/list. A tie is "auto" when g is
 // authorized with peer but g has not added peer to its FriendList. Those ties
 // only existed because Open Host was applying for that peer; if it no longer
 // applies, the tie is revoked and the peer is told that g went offline.
-func (g *GameSpySession) openHostDisabledLocked(lock bool) {
-	if lock {
-		mutex.Lock()
-		defer mutex.Unlock()
-	}
-
+// Expects the mutex to be locked.
+func (g *GameSpySession) openHostDisabledLocked() {
 	authCopy := append([]uint32(nil), g.AuthFriendList...)
 	for _, id := range authCopy {
 		if g.isFriendAdded(id) && !g.isOpenHostFriend(id) {

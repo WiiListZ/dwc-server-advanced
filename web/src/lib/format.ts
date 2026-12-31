@@ -208,9 +208,9 @@ export function sortRoomsSelfFirst(rooms: Room[], account?: Account): Room[] {
 }
 
 export function roleLabel(role?: string): string {
-  if (role === "player") return "User"
+  if (role === "player") return "Player"
   if (role === "moderator") return "Moderator"
-  if (role === "owner") return "Administrator"
+  if (role === "owner") return "Owner"
   return role || "Account"
 }
 

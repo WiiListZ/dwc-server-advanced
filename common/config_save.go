@@ -1,6 +1,8 @@
 package common
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,10 +16,12 @@ const configHeader = `# dwc-server-advanced configuration.
 
 `
 
-// ConfigFileExists reports whether a config file can be loaded.
+// ConfigFileExists reports whether a config file is present. A file that
+// exists but cannot be read counts as present: the setup wizard must never
+// open again on a server that is already configured.
 func ConfigFileExists() bool {
 	_, _, err := readConfigFile()
-	return err == nil
+	return err == nil || !(errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNoConfigFile))
 }
 
 // ConfigFilePath is the file SaveConfig writes: WWFC_CONFIG if set, else
@@ -26,18 +30,23 @@ func ConfigFilePath() string {
 	if path := strings.TrimSpace(os.Getenv("WWFC_CONFIG")); path != "" && strings.ToLower(filepath.Ext(path)) != ".xml" {
 		return path
 	}
+	// Same order as readConfigFile, so a save changes the file that is read.
+	if _, err := os.Stat("config.yml"); err == nil {
+		return "config.yml"
+	}
 	if _, err := os.Stat("config.yaml"); err == nil {
 		return "config.yaml"
 	}
 	return "config.yml"
 }
 
-// DefaultConfig is the config used when a key is missing from the file.
+// DefaultConfig is the config a new server starts with.
 func DefaultConfig() Config {
 	cfg, err := parseConfig([]byte("{}"), "config.yml")
 	if err != nil {
 		panic(err)
 	}
+	cfg.AllowMultipleDeviceIDs = DeviceIDModeSameIPAddress
 	return cfg
 }
 

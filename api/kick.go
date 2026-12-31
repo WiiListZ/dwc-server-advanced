@@ -54,9 +54,7 @@ type KickRequestSpec struct {
 }
 
 func handleKickImpl(r *http.Request) (bool, string, int) {
-	// TODO: Actual authentication rather than a fixed secret
-
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, maxAPIRequestBody))
 	if err != nil {
 		return false, "Unable to read request body", http.StatusBadRequest
 	}
@@ -67,8 +65,8 @@ func handleKickImpl(r *http.Request) (bool, string, int) {
 		return false, err.Error(), http.StatusBadRequest
 	}
 
-	if apiSecret == "" || req.Secret != apiSecret {
-		return false, "Invalid API secret in request", http.StatusUnauthorized
+	if message, status := checkAPISecret(r, req.Secret); status != 0 {
+		return false, message, status
 	}
 
 	if req.ProfileID == 0 {

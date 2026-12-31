@@ -18,11 +18,6 @@ func StartServer(reload bool) {
 
 	// Start SQL
 	db = database.Start(config)
-	db.RegisterEvents(config, []string{
-		"mkw_ghost_downloaded",
-		"mkw_ghost_uploaded",
-		"mkw_invalid_ghost_upload",
-	})
 }
 
 func Shutdown() {

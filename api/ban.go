@@ -51,11 +51,13 @@ func HandleBan(w http.ResponseWriter, r *http.Request) {
 }
 
 type BanRequestSpec struct {
-	Secret       string `json:"secret"`
-	ProfileID    uint32 `json:"pid"`
-	Days         uint64 `json:"days"`
-	Hours        uint64 `json:"hours"`
-	Minutes      uint64 `json:"minutes"`
+	Secret    string `json:"secret"`
+	ProfileID uint32 `json:"pid"`
+	Days      uint64 `json:"days"`
+	Hours     uint64 `json:"hours"`
+	Minutes   uint64 `json:"minutes"`
+	// Tos selects a full ban. Without it the player is only kept out of public
+	// matches. The name of the field stays, so existing tools keep working.
 	Tos          bool   `json:"tos"`
 	Reason       string `json:"reason"`
 	ReasonHidden string `json:"reason_hidden"`
@@ -63,9 +65,7 @@ type BanRequestSpec struct {
 }
 
 func handleBanImpl(r *http.Request) (bool, string, int) {
-	// TODO: Actual authentication rather than a fixed secret
-
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, maxAPIRequestBody))
 	if err != nil {
 		return false, "Unable to read request body", http.StatusBadRequest
 	}
@@ -76,8 +76,8 @@ func handleBanImpl(r *http.Request) (bool, string, int) {
 		return false, err.Error(), http.StatusBadRequest
 	}
 
-	if apiSecret == "" || req.Secret != apiSecret {
-		return false, "Invalid API secret in request", http.StatusUnauthorized
+	if message, status := checkAPISecret(r, req.Secret); status != 0 {
+		return false, message, status
 	}
 
 	if req.ProfileID == 0 {
@@ -93,24 +93,28 @@ func handleBanImpl(r *http.Request) (bool, string, int) {
 		moderator = "admin"
 	}
 
-	minutes := req.Days*24*60 + req.Hours*60 + req.Minutes
+	minutes := banLengthMinutes(req.Days, req.Hours, req.Minutes)
 	if minutes == 0 {
 		return false, "Ban length missing or 0", http.StatusBadRequest
 	}
 
 	length := time.Duration(minutes) * time.Minute
 
-	logging.Notice("API:"+moderator, "Ban profile:", aurora.Cyan(req.ProfileID), "TOS:", aurora.Cyan(req.Tos), "Length:", aurora.Cyan(length), "Reason:", aurora.BrightCyan(req.Reason), "Reason (Hidden):", aurora.BrightCyan(req.ReasonHidden))
+	logging.Notice("API:"+moderator, "Ban profile:", aurora.Cyan(req.ProfileID), "Full ban:", aurora.Cyan(req.Tos), "Length:", aurora.Cyan(length), "Reason:", aurora.BrightCyan(req.Reason), "Reason (Hidden):", aurora.BrightCyan(req.ReasonHidden))
 
 	if !db.BanUser(req.ProfileID, req.Tos, length, req.Reason, req.ReasonHidden, moderator) {
 		return false, "Failed to ban user", http.StatusInternalServerError
 	}
 
-	gpcm.KickPlayerCustomMessage(req.ProfileID, req.Reason, gpcm.WWFCMsgProfileRestrictedCustom)
+	message := gpcm.WWFCMsgProfileRestrictedNowCustom
+	if req.Tos {
+		message = gpcm.WWFCMsgProfileBannedCustom
+	}
+	gpcm.KickPlayerCustomMessage(req.ProfileID, req.Reason, message)
 
 	logging.Event("profile_banned", map[string]any{
 		"profile_id":     req.ProfileID,
-		"tos_violation":  req.Tos,
+		"full_ban":       req.Tos,
 		"length_minutes": minutes,
 		"reason":         req.Reason,
 		"reason_hidden":  req.ReasonHidden,

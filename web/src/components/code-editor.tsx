@@ -90,6 +90,7 @@ export function languageFor(fileName: string): Extension[] {
 const baseTheme = EditorView.theme({
   "&": { height: "100%", fontSize: "13px", backgroundColor: "transparent" },
   ".cm-scroller": { fontFamily: "var(--font-mono, ui-monospace, monospace)", lineHeight: "1.55" },
+  ".cm-gutters, .cm-gutterElement": { color: "var(--muted-foreground)" },
   ".cm-gutters": { backgroundColor: "transparent", borderRight: "1px solid var(--border)" },
   "&.cm-focused": { outline: "none" },
 })
@@ -145,6 +146,7 @@ export default function CodeEditor({
           ...languageFor(fileName),
           EditorState.readOnly.of(readOnly),
           EditorView.lineWrapping,
+          EditorView.contentAttributes.of({ "aria-label": `Content of ${fileName}`, tabindex: "0" }),
           EditorView.updateListener.of((update) => {
             if (update.docChanged) callbacks.current.onChange(update.state.doc.toString())
           }),

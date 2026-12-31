@@ -57,8 +57,8 @@ type EndedMKWRace struct {
 	InGameEndAttempts int      `json:"in_game_end_attempts"`
 	ServerStateReset  bool     `json:"server_state_reset"`
 	PayloadTargets    int      `json:"payload_targets"`
+	WaitingPlayers    int      `json:"waiting_players"`
 	DisconnectTargets int      `json:"disconnect_targets"`
-	FallbackSeconds   int      `json:"fallback_seconds,omitempty"`
 }
 
 const (
@@ -307,7 +307,11 @@ func EndMKWRace(roomID string, endMode string) (EndedMKWRace, bool, string) {
 		mutex.Unlock()
 		return EndedMKWRace{}, false, "room is not a Mario Kart Wii room"
 	}
-	if !mkwRaceActive(group) {
+	inGame := endMode == MKWRaceEndModeAuto || endMode == MKWRaceEndModeNativeTry
+	if support := mkwRaceEndSupportLocked(group); inGame && support == mkwRaceEndNoPayload {
+		mutex.Unlock()
+		return EndedMKWRace{}, false, errNoPayloadInRoom
+	} else if !mkwRaceActive(group) && !(inGame && support == mkwRaceEndReady) {
 		mutex.Unlock()
 		return EndedMKWRace{}, false, "room is not in a started game"
 	}
@@ -322,24 +326,14 @@ func EndMKWRace(roomID string, endMode string) (EndedMKWRace, bool, string) {
 		},
 	}
 	var inGameEndMessages []queuedServerMatchMessage
-	var payloadIDs, disconnectIDs []uint32
+	var payloadIDs []uint32
+	waiting := 0
 	switch endMode {
-	case MKWRaceEndModeAuto:
-		inGameEndMessages, payloadIDs, disconnectIDs = buildMKWRaceAutoEndMessagesLocked(group)
+	case MKWRaceEndModeAuto, MKWRaceEndModeNativeTry:
+		inGameEndMessages, payloadIDs, waiting = buildMKWRacePayloadEndMessagesLocked(group, nil)
 		if len(inGameEndMessages) == 0 {
 			mutex.Unlock()
-			return EndedMKWRace{}, false, "no eligible in-game players to notify"
-		}
-	case MKWRaceEndModeNativeTry:
-		inGameEndMessages = buildMKWRacePayloadEndMessagesLocked(group)
-		if len(inGameEndMessages) == 0 {
-			mutex.Unlock()
-			return EndedMKWRace{}, false, "no eligible in-game players to notify"
-		}
-		for _, message := range inGameEndMessages {
-			if profileID, err := strconv.ParseUint(message.receiver.Data["dwc_pid"], 10, 32); err == nil {
-				payloadIDs = append(payloadIDs, uint32(profileID))
-			}
+			return EndedMKWRace{}, false, errNoPayloadInRoom
 		}
 	case MKWRaceEndModeForceDisconnect:
 		inGameEndMessages = buildMKWRaceForceDisconnectMessagesLocked(group)
@@ -347,68 +341,33 @@ func EndMKWRace(roomID string, endMode string) (EndedMKWRace, bool, string) {
 			mutex.Unlock()
 			return EndedMKWRace{}, false, "no eligible in-game peer links to force-close"
 		}
-		for _, message := range inGameEndMessages {
-			if profileID, err := strconv.ParseUint(message.receiver.Data["dwc_pid"], 10, 32); err == nil {
-				disconnectIDs = append(disconnectIDs, uint32(profileID))
-			}
-		}
+		ended.DisconnectTargets = len(inGameEndMessages)
 	case MKWRaceEndModeTrackingOnly:
 	default:
 		mutex.Unlock()
 		return EndedMKWRace{}, false, "invalid end mode"
 	}
+	ended.PayloadTargets = len(payloadIDs)
+	ended.WaitingPlayers = waiting
 
-	if matchLog, ok := panelMatchLogFromGroupLocked(group); ok {
-		go recordPanelMatchLog(matchLog, true)
+	// The race is still running until a console reports its end, so the
+	// moderator can press End race again.
+	if len(payloadIDs) == 0 {
+		endMKWRaceTrackingLocked(group)
+		ended.ServerStateReset = true
 	}
-	markMKWRaceEndedLocked(group)
-	ended.ServerStateReset = true
 
 	var request *mkwRaceEndRequest
 	if endMode != MKWRaceEndModeTrackingOnly {
-		request = startMKWRaceEndRequestLocked(group, endMode, payloadIDs, disconnectIDs)
+		request = startMKWRaceEndRequestLocked(group, endMode, payloadIDs, waiting, ended.DisconnectTargets)
 	}
-	ended.PayloadTargets = len(payloadIDs)
-	ended.DisconnectTargets = len(disconnectIDs)
-	fallback := endMode == MKWRaceEndModeAuto && len(payloadIDs) > 0
-	if fallback {
-		ended.FallbackSeconds = int(mkwRaceEndFallbackDelay / time.Second)
-	}
-
 	mutex.Unlock()
 
 	ended.InGameEndAttempts = sendQueuedServerMatchMessages(inGameEndMessages)
-	if fallback {
-		scheduleMKWRaceEndFallback(group, request)
+	if len(payloadIDs) > 0 {
+		scheduleMKWRaceEndResend(group, request, mkwRaceEndMaxResends)
 	}
 	return ended, true, ""
-}
-
-func buildMKWRacePayloadEndMessagesLocked(group *Group) []queuedServerMatchMessage {
-	if group == nil || group.GameName != "mariokartwii" {
-		return nil
-	}
-
-	sender, targets := mkwRaceEndCommandParticipantsLocked(group)
-	if sender == nil || len(targets) == 0 {
-		return nil
-	}
-
-	message, ok := buildServerMatchCommandMessageLocked(sender, common.MatchWWFCMKWRaceEnd, common.MatchCommandData{
-		Version: 90,
-	})
-	if !ok {
-		return nil
-	}
-
-	messages := make([]queuedServerMatchMessage, 0, len(targets))
-	for _, target := range targets {
-		messages = append(messages, queuedServerMatchMessage{
-			receiver: target.session,
-			message:  message,
-		})
-	}
-	return messages
 }
 
 func buildMKWRaceForceDisconnectMessagesLocked(group *Group) []queuedServerMatchMessage {
@@ -604,12 +563,14 @@ func processResvOK(moduleName string, matchVersion int, reservation common.Match
 	// Keep group ID updated
 	group.GroupID = resvOK.GroupID
 
-	// Set connecting
-	sender.Data["+conn_"+destination.Data["+joinindex"]] = "1"
-	destination.Data["+conn_"+sender.Data["+joinindex"]] = "1"
+	setConnecting := func() {
+		sender.Data["+conn_"+destination.Data["+joinindex"]] = "1"
+		destination.Data["+conn_"+sender.Data["+joinindex"]] = "1"
+	}
 
 	if group.players[destination] {
 		// Player is already in the group
+		setConnecting()
 		if matchLog, ok := panelMatchLogFromGroupLocked(group); ok {
 			go recordPanelMatchLog(matchLog, true)
 		}
@@ -627,15 +588,17 @@ func processResvOK(moduleName string, matchVersion int, reservation common.Match
 		},
 	)
 
+	// Leave the old group first, it knows the player by the old join index
+	if destination.groupPointer != nil {
+		destination.removeFromGroup()
+	}
+
 	group.LastJoinIndex++
 	destination.Data["+joinindex"] = strconv.Itoa(group.LastJoinIndex)
 	if matchVersion == 90 {
 		destination.Data["+localplayers"] = strconv.FormatUint(uint64(reservation.LocalPlayerCount), 10)
 	}
-
-	if destination.groupPointer != nil && destination.groupPointer != group {
-		destination.removeFromGroup()
-	}
+	setConnecting()
 
 	group.players[destination] = true
 	destination.groupPointer = group
@@ -801,7 +764,7 @@ func checkReservationAllowed(moduleName string, sender, destination *Session, jo
 
 	if destination.groupPointer == nil {
 		// Destination is not in a group, check their dwc_mtype instead
-		if destination.Data["dwc_mtype"] != "2" && destination.Data["dwc_mtype"] != "3" {
+		if matchTypeLabel(destination.Data["dwc_mtype"]) != "private" {
 			return "restricted_join"
 		}
 
@@ -809,7 +772,7 @@ func checkReservationAllowed(moduleName string, sender, destination *Session, jo
 		return "ok"
 	}
 
-	if destination.groupPointer.MatchType != "private" {
+	if matchTypeLabel(destination.groupPointer.MatchType) != "private" {
 		return "restricted_join"
 	}
 
@@ -851,90 +814,78 @@ func CheckGPReservationAllowed(senderIP uint64, senderPid uint32, destPid uint32
 	return checkReservationAllowed(moduleName, from, to, joinType)
 }
 
-func ProcessNATNEGReport(result byte, ip1 string, ip2 string) {
-	moduleName := "QR2:NATNEGReport"
+// NATNEGResult is the outcome of a NAT negotiation between two consoles.
+type NATNEGResult int
 
-	ip1Lookup := makeLookupAddr(ip1)
-	ip2Lookup := makeLookupAddr(ip2)
+const (
+	NATNEGFailed NATNEGResult = iota
+	NATNEGSucceeded
+	NATNEGTimedOut
+)
+
+// ProcessNATNEGReport records the outcome of a NAT negotiation. The peers may be
+// unknown to QR2 or in different groups, the result is still worth a log entry.
+func ProcessNATNEGReport(result NATNEGResult, ip1 string, ip2 string) {
+	moduleName := "QR2:NATNEGReport"
 
 	mutex.Lock()
 	defer mutex.Unlock()
 
-	session1 := sessions[ip1Lookup]
-	if session1 == nil {
-		logging.Warn(moduleName, "Received NATNEG report for non-existent IP", aurora.Cyan(ip1))
-		return
+	session1 := sessions[makeLookupAddr(ip1)]
+	session2 := sessions[makeLookupAddr(ip2)]
+	peers := []map[string]string{{"ip_address": ip1}, {"ip_address": ip2}}
+	for i, session := range []*Session{session1, session2} {
+		if session != nil {
+			peers[i]["profile_id"] = session.Data["dwc_pid"]
+		}
+	}
+	eventData := map[string]any{"peers": peers}
+
+	eventType := "natneg_succeeded"
+	switch result {
+	case NATNEGFailed:
+		eventType = "natneg_failed"
+		eventData["reason"] = "The consoles could not reach each other"
+	case NATNEGTimedOut:
+		eventType = "natneg_failed"
+		eventData["reason"] = "A console did not answer in time"
 	}
 
-	session2 := sessions[ip2Lookup]
-	if session2 == nil {
-		logging.Warn(moduleName, "Received NATNEG report for non-existent IP", aurora.Cyan(ip2))
-		return
-	}
-
-	if session1.groupPointer == nil || session1.groupPointer != session2.groupPointer {
-		logging.Error(moduleName, "Received NATNEG report for two IPs in different groups")
-		return
-	}
-
-	resultString := "3"
-	if result == 1 {
-		// Success
-		resultString = "2"
-	}
-
-	session1.Data["+conn_"+session2.Data["+joinindex"]] = resultString
-	session2.Data["+conn_"+session1.Data["+joinindex"]] = resultString
-
-	if result != 1 {
-		// Increment +conn_fail
-		connFail1, _ := strconv.Atoi(session1.Data["+conn_fail"])
-		connFail2, _ := strconv.Atoi(session2.Data["+conn_fail"])
-		connFail1++
-		connFail2++
-		session1.Data["+conn_fail"] = strconv.Itoa(connFail1)
-		session2.Data["+conn_fail"] = strconv.Itoa(connFail2)
-		logging.Event(
-			"natneg_failed",
-			map[string]any{
-				"dwc_group_id": session1.groupPointer.GroupID,
-				"group_name":   session1.groupPointer.GroupName,
-				"peers": []map[string]string{
-					{
-						"profile_id":   session1.Data["dwc_pid"],
-						"failed_count": strconv.Itoa(connFail1),
-						"ip_address":   ip1,
-					},
-					{
-						"profile_id":   session2.Data["dwc_pid"],
-						"failed_count": strconv.Itoa(connFail2),
-						"ip_address":   ip2,
-					},
-				},
-			},
-		)
+	if session1 == nil || session2 == nil {
+		logging.Warn(moduleName, "Received NATNEG report for unknown sessions:", aurora.Cyan(ip1), aurora.Cyan(ip2))
+	} else if session1.groupPointer == nil || session1.groupPointer != session2.groupPointer {
+		logging.Warn(moduleName, "Received NATNEG report for two IPs in different groups")
 	} else {
-		logging.Event(
-			"natneg_succeeded",
-			map[string]any{
-				"dwc_group_id": session1.groupPointer.GroupID,
-				"group_name":   session1.groupPointer.GroupName,
-				"peers": []map[string]string{
-					{
-						"profile_id": session1.Data["dwc_pid"],
-						"ip_address": ip1,
-					},
-					{
-						"profile_id": session2.Data["dwc_pid"],
-						"ip_address": ip2,
-					},
-				},
-			},
-		)
+		eventData["dwc_group_id"] = session1.groupPointer.GroupID
+		eventData["group_name"] = session1.groupPointer.GroupName
+
+		connection := "3"
+		if result == NATNEGSucceeded {
+			connection = "2"
+		}
+		session1.Data["+conn_"+session2.Data["+joinindex"]] = connection
+		session2.Data["+conn_"+session1.Data["+joinindex"]] = connection
+
+		if result != NATNEGSucceeded {
+			for i, session := range []*Session{session1, session2} {
+				failed, _ := strconv.Atoi(session.Data["+conn_fail"])
+				session.Data["+conn_fail"] = strconv.Itoa(failed + 1)
+				peers[i]["failed_count"] = session.Data["+conn_fail"]
+			}
+		}
 	}
+
+	// Every console repeats its report until it is acknowledged
+	logging.EventThrottled(ip1+" "+ip2, 10*time.Second, eventType, eventData)
 }
 
-func ProcessUSER(senderPid uint32, senderIP uint64, packet []byte) {
+// rejectUSER disconnects a player whose player data was tampered with.
+func rejectUSER(profileID uint32, address string, reason string) {
+	reportGPError(profileID, "bad_packet")
+	reportSecurityEvent("invalid_player_data", profileID, address, reason)
+}
+
+func ProcessUSER(senderPid uint32, senderIP uint64, packet []byte) []string {
 	moduleName := "QR2:ProcessUSER/" + strconv.FormatUint(uint64(senderPid), 10)
 
 	mutex.Lock()
@@ -942,23 +893,23 @@ func ProcessUSER(senderPid uint32, senderIP uint64, packet []byte) {
 	if login == nil {
 		mutex.Unlock()
 		logging.Warn(moduleName, "Received USER packet from non-existent profile ID", aurora.Cyan(senderPid))
-		return
+		return nil
 	}
 
 	session := login.session
 	if session == nil {
 		mutex.Unlock()
 		logging.Warn(moduleName, "Received USER packet from profile ID", aurora.Cyan(senderPid), "but no session exists")
-		return
+		return nil
 	}
+	address := session.Addr.String()
 	mutex.Unlock()
 
 	miiGroupCount := binary.BigEndian.Uint16(packet[0x04:0x06])
 	if miiGroupCount != 2 {
 		logging.Error(moduleName, "Received USER packet with unexpected Mii group count", aurora.Cyan(miiGroupCount))
-		// Kick the client
-		gpErrorCallback(senderPid, "bad_packet")
-		return
+		rejectUSER(senderPid, address, "Unexpected number of Mii groups")
+		return nil
 	}
 
 	miiGroupBitflags := binary.BigEndian.Uint32(packet[0x00:0x04])
@@ -974,8 +925,8 @@ func ProcessUSER(senderPid uint32, senderIP uint64, packet []byte) {
 		mii := common.RawMiiFromBytes(packet[index : index+0x4C])
 		if mii.CalculateMiiCRC() != 0x0000 {
 			logging.Error(moduleName, "Received USER packet with invalid Mii data CRC")
-			gpErrorCallback(senderPid, "bad_packet")
-			return
+			rejectUSER(senderPid, address, "The Mii data has a wrong checksum")
+			return nil
 		}
 
 		createId := binary.BigEndian.Uint64(packet[index+0x18 : index+0x20])
@@ -986,8 +937,8 @@ func ProcessUSER(senderPid uint32, senderIP uint64, packet []byte) {
 			decodedName, err := common.GetWideString(packet[index+0x2:index+0x2+20], binary.BigEndian)
 			if err != nil {
 				logging.Error(moduleName, "Failed to parse Mii name:", err)
-				gpErrorCallback(senderPid, "bad_packet")
-				return
+				rejectUSER(senderPid, address, "The Mii name is not valid text")
+				return nil
 			}
 
 			miiName = append(miiName, decodedName)
@@ -999,10 +950,16 @@ func ProcessUSER(senderPid uint32, senderIP uint64, packet []byte) {
 	mutex.Lock()
 	defer mutex.Unlock()
 
+	// A guest who left must not stay visible in the room
+	for i := 0; i < int(miiGroupCount); i++ {
+		delete(session.Data, "+mii"+strconv.Itoa(i))
+		delete(session.Data, "+mii_name"+strconv.Itoa(i))
+	}
 	for i, name := range miiName {
 		session.Data["+mii"+strconv.Itoa(i)] = miiData[i]
 		session.Data["+mii_name"+strconv.Itoa(i)] = name
 	}
+	return miiName
 }
 
 // findNewServer attempts to find the new server/host in the group when the current server goes down.
@@ -1025,6 +982,11 @@ func (g *Group) findNewServer() {
 			server = session
 			serverJoinIndex = joinIndex
 		}
+	}
+
+	if server == g.server {
+		g.updateMatchType()
+		return
 	}
 
 	eventData := map[string]any{

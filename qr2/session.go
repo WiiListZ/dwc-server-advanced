@@ -4,6 +4,7 @@ import (
 	"dwc-server-advanced/common"
 	"dwc-server-advanced/logging"
 	"encoding/gob"
+	"maps"
 	"math/rand"
 	"net"
 	"os"
@@ -41,6 +42,9 @@ type Session struct {
 	messageAckWaker *sleep.Waker
 	groupPointer    *Group
 	GroupName       string
+
+	// exploitSending is set while a goroutine repeats the client exploit.
+	exploitSending bool
 }
 
 var (
@@ -50,10 +54,20 @@ var (
 )
 
 // Remove a session. Expects the global mutex to already be locked.
-func removeSession(addr uint64) {
+func removeSession(addr uint64, reason string) {
 	session := sessions[addr]
 	if session == nil {
 		return
+	}
+
+	if pid := session.Data["dwc_pid"]; pid != "" {
+		logging.Event("server_session_closed", map[string]any{
+			"profile_id":       pid,
+			"game_name":        session.Data["gamename"],
+			"ip_address":       session.Addr.String(),
+			"duration_seconds": int(time.Since(session.CreatedAt).Seconds()),
+			"reason":           reason,
+		})
 	}
 
 	session.messageAckWaker.Assert()
@@ -68,7 +82,7 @@ func removeSession(addr uint64) {
 	}
 
 	// Delete search ID lookup
-	delete(sessionBySearchID, sessions[addr].SearchID)
+	delete(sessionBySearchID, session.SearchID)
 
 	delete(sessions, addr)
 }
@@ -121,7 +135,6 @@ func (session *Session) removeFromGroup() {
 
 	session.groupPointer = nil
 	session.GroupName = ""
-
 }
 
 // Update session data, creating the session if it doesn't exist. Returns a copy of the session data.
@@ -138,6 +151,7 @@ func setSessionData(moduleName string, addr net.Addr, sessionId uint32, payload 
 
 	if sessionExists && session.Addr.String() != addr.String() {
 		logging.Error(moduleName, "Session IP mismatch")
+		logging.ReportMalformedPacket("QR2", addr.String(), "session belongs to another address")
 		return Session{}, false
 	}
 
@@ -201,6 +215,7 @@ func (session *Session) setProfileID(moduleName string, newPID string, gpcmIP st
 	if oldPID, oldPIDValid := session.Data["dwc_pid"]; oldPIDValid && oldPID != "" {
 		if newPID != oldPID {
 			logging.Error(moduleName, "New dwc_pid mismatch: new:", aurora.Cyan(newPID), "old:", aurora.Cyan(oldPID))
+			// Another profile on the same console is normal, no alert here
 			return false
 		}
 
@@ -228,15 +243,13 @@ func (session *Session) setProfileID(moduleName string, newPID string, gpcmIP st
 	// TODO: Some kind of authentication
 	if gpcmIP != "" && gpcmIP != gpPublicIP {
 		logging.Error(moduleName, "TCP public IP mismatch: SB:", aurora.Cyan(gpcmIP), "GP:", aurora.Cyan(gpPublicIP))
+		reportSecurityEvent("profile_spoof_blocked", uint32(profileID), gpcmIP, "The profile is logged in from another address")
 		return false
 	}
 
 	if ratingError := checkValidRating(moduleName, session.Data); ratingError != "ok" {
-		profileId := loginInfo.ProfileID
-
-		mutex.Unlock()
-		gpErrorCallback(profileId, ratingError)
-		mutex.Lock()
+		reportGPError(loginInfo.ProfileID, ratingError)
+		reportSecurityEvent("invalid_elo_detected", loginInfo.ProfileID, session.Addr.String(), describeRating(session.Data))
 		return false
 	}
 
@@ -245,7 +258,7 @@ func (session *Session) setProfileID(moduleName string, newPID string, gpcmIP st
 	// Constraint: only one session can exist with a given profile ID
 	if loginInfo.session != nil {
 		logging.Notice(moduleName, "Removing outdated session", aurora.BrightCyan(loginInfo.session.Addr.String()), "with PID", aurora.Cyan(newPID))
-		removeSession(makeLookupAddr(loginInfo.session.Addr.String()))
+		removeSession(makeLookupAddr(loginInfo.session.Addr.String()), "The player opened a new session")
 	}
 
 	loginInfo.session = session
@@ -261,6 +274,11 @@ func (session *Session) setProfileID(moduleName string, newPID string, gpcmIP st
 
 	session.Data["dwc_pid"] = newPID
 	logging.Notice(moduleName, "Opened session with PID", aurora.Cyan(newPID))
+	logging.Event("server_session_opened", map[string]any{
+		"profile_id": newPID,
+		"game_name":  session.Data["gamename"],
+		"ip_address": session.Addr.String(),
+	})
 
 	return true
 }
@@ -270,8 +288,9 @@ func makeLookupAddr(addr string) uint64 {
 	return (uint64(port) << 32) | uint64(uint32(ip))
 }
 
-// Get a copy of the list of servers
-func GetSessionServers() []map[string]string {
+// GetSessionServers returns a copy of the data of every online server. If a game
+// name is given only the servers of that game are returned.
+func GetSessionServers(gameName string) []map[string]string {
 	var servers []map[string]string
 	var unreachable []uint64
 	currentTime := time.Now().UTC().Unix()
@@ -288,17 +307,18 @@ func GetSessionServers() []map[string]string {
 			continue
 		}
 
-		if !session.Authenticated {
+		if !session.Authenticated || (gameName != "" && session.Data["gamename"] != gameName) {
 			continue
 		}
 
-		servers = append(servers, session.Data)
+		// The data changes with every heartbeat, so callers need a copy
+		servers = append(servers, maps.Clone(session.Data))
 	}
 
 	// Remove unreachable sessions
 	for _, sessionAddr := range unreachable {
 		logging.Notice("QR2", "Removing unreachable session", aurora.BrightCyan(sessions[sessionAddr].Addr.String()))
-		removeSession(sessionAddr)
+		removeSession(sessionAddr, "The game stopped sending updates")
 	}
 
 	return servers

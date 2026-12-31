@@ -1,28 +1,27 @@
-import { Crown, Eraser, Link2, Plus, ShieldCheck, Trash2 } from "lucide-react"
+import type { ColumnDef } from "@tanstack/react-table"
+import { ArrowLeft, UserPlus } from "lucide-react"
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { toast } from "sonner"
 
 import { useConfirm } from "@/components/confirm"
-import { SearchInput } from "@/components/filters"
-import { StatusBadge } from "@/components/status-badge"
-import { Avatar, AvatarFallback } from "@/components/ui/avatar"
-import { Badge } from "@/components/ui/badge"
+import { DataTable } from "@/components/data-table"
+import { FilterSelect } from "@/components/filters"
+import { FormDialog } from "@/components/form-dialog"
+import { FormSection, FormSections } from "@/components/form-section"
+import { LoadError } from "@/components/load-error"
+import { PlayerCodeText, PlayerCodes } from "@/components/player-code"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
-import { Field, FieldContent, FieldGroup, FieldLabel } from "@/components/ui/field"
+import { Checkbox } from "@/components/ui/checkbox"
+import { Field, FieldContent, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import { Separator } from "@/components/ui/separator"
-import { Skeleton } from "@/components/ui/skeleton"
-import { Spinner } from "@/components/ui/spinner"
-import { Switch } from "@/components/ui/switch"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { Label } from "@/components/ui/label"
+import { UserAvatar } from "@/components/user-avatar"
 import { api, errorMessage, list, type Account, type Rights } from "@/lib/api"
-import { fmtDate, initials, roleLabel } from "@/lib/format"
-import { EMPTY_RIGHTS, LOG_TYPES, RIGHT_GROUPS, rightsSummary } from "@/lib/rights"
-import { cn } from "@/lib/utils"
-import { useLiveArea } from "@/pages/panel/panel-context"
+import { PASSWORD_HINT, passwordProblem, USERNAME_HINT, usernameProblem } from "@/lib/credentials"
+import { fmtDate, roleLabel } from "@/lib/format"
+import { EMPTY_RIGHTS, LOG_TYPES, RIGHT_GROUPS, rightsCount, type RightItem } from "@/lib/rights"
+import { useLeave, useLiveArea } from "@/pages/panel/panel-context"
+import { SaveBar } from "@/pages/panel/save-bar"
 
 const ITEMS = RIGHT_GROUPS.flatMap((g) => g.items)
 type Draft = { items: Record<string, boolean>; logs: string[] }
@@ -32,21 +31,24 @@ function draftFrom(account: Account): Draft {
   return { items: Object.fromEntries(ITEMS.map((item) => [item.id, item.keys.some((k) => rights[k])])), logs: [...(rights.log_types ?? [])] }
 }
 
-function rightsFrom(draft: Draft): Rights {
-  const rights: Rights = { ...EMPTY_RIGHTS, log_types: [] }
+// Rights this page does not show keep their value.
+function rightsFrom(draft: Draft, account: Account): Rights {
+  const rights: Rights = { ...EMPTY_RIGHTS, ...account.rights, log_types: [] }
+  for (const item of ITEMS) for (const key of item.keys) rights[key] = false
   for (const item of ITEMS) if (draft.items[item.id]) for (const key of item.keys) rights[key] = true
   if (rights.view_logs) rights.log_types = LOG_TYPES.map((t) => t.key).filter((k) => draft.logs.includes(k))
   return rights
 }
 
-const roleTone = (role: string) => (role === "owner" ? "info" : role === "moderator" ? "warning" : "neutral")
-
 function NewModeratorDialog({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: () => void }) {
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
+  const [problems, setProblems] = useState<{ username?: string; password?: string }>({})
   const [busy, setBusy] = useState(false)
-  async function submit(event: React.FormEvent) {
-    event.preventDefault()
+  async function submit() {
+    const found = { username: usernameProblem(username), password: passwordProblem(password) }
+    setProblems(found)
+    if (found.username || found.password) return
     setBusy(true)
     try {
       await api("/api/panel/accounts", { method: "POST", body: { username: username.trim(), password } })
@@ -62,51 +64,58 @@ function NewModeratorDialog({ open, onClose, onCreated }: { open: boolean; onClo
     }
   }
   return (
-    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-sm">
-        <form onSubmit={submit} className="grid gap-5">
-          <DialogHeader>
-            <DialogTitle>New moderator</DialogTitle>
-            <DialogDescription>Starts with the default moderator rights. Adjust them right after.</DialogDescription>
-          </DialogHeader>
-          <FieldGroup>
-            <Field>
-              <FieldLabel htmlFor="nm-user">Username</FieldLabel>
-              <Input id="nm-user" autoFocus autoComplete="off" required value={username} onChange={(e) => setUsername(e.target.value)} />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="nm-pass">Password</FieldLabel>
-              <Input id="nm-pass" type="password" autoComplete="new-password" required value={password} onChange={(e) => setPassword(e.target.value)} />
-            </Field>
-          </FieldGroup>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={busy || !username.trim() || !password}>
-              {busy && <Spinner />} Create
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+    <FormDialog
+      open={open}
+      onClose={onClose}
+      title="New moderator"
+      description="Starts with the default moderator rights. You can change them right after."
+      submitLabel="Create"
+      busy={busy}
+      disabled={!username.trim() || !password}
+      onSubmit={() => void submit()}
+      className="sm:max-w-md"
+    >
+      <FieldGroup>
+        <Field data-invalid={!!problems.username}>
+          <FieldLabel htmlFor="nm-user">Username</FieldLabel>
+          <Input id="nm-user" autoFocus autoComplete="off" required aria-invalid={!!problems.username} value={username} onChange={(e) => setUsername(e.target.value)} />
+          {problems.username ? <FieldError>{problems.username}</FieldError> : <FieldDescription>{USERNAME_HINT}</FieldDescription>}
+        </Field>
+        <Field data-invalid={!!problems.password}>
+          <FieldLabel htmlFor="nm-pass">Password</FieldLabel>
+          <Input id="nm-pass" type="password" autoComplete="new-password" required aria-invalid={!!problems.password} value={password} onChange={(e) => setPassword(e.target.value)} />
+          {problems.password ? <FieldError>{problems.password}</FieldError> : <FieldDescription>{PASSWORD_HINT}</FieldDescription>}
+        </Field>
+      </FieldGroup>
+    </FormDialog>
   )
 }
 
-function AccountDetail({ account, onChanged }: { account: Account; onChanged: () => void }) {
+const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`
+
+/** What one account may do, with the buttons to change it. */
+function AccountPage({ account, onBack, onChanged }: { account: Account; onBack: () => void; onChanged: () => void }) {
   const { confirm } = useConfirm()
   const [draft, setDraft] = useState<Draft>(() => draftFrom(account))
   const [busy, setBusy] = useState(false)
-  useEffect(() => setDraft(draftFrom(account)), [account])
-
-  const original = useMemo(() => JSON.stringify(rightsFrom(draftFrom(account))), [account])
-  const dirty = JSON.stringify(rightsFrom(draft)) !== original
+  const original = useMemo(() => JSON.stringify(rightsFrom(draftFrom(account), account)), [account])
+  // The list reloads whenever any account changes: only a change to the rights
+  // of this one may replace what the owner is editing.
+  useEffect(() => setDraft(draftFrom(account)), [account.id, original])
+  const dirty = JSON.stringify(rightsFrom(draft, account)) !== original
   const owner = account.role === "owner"
+
+  function toggle(item: RightItem, on: boolean) {
+    setDraft((d) => {
+      const logs = !item.logsToggle ? d.logs : !on ? [] : d.logs.length ? d.logs : LOG_TYPES.map((t) => t.key)
+      return { items: { ...d.items, [item.id]: on }, logs }
+    })
+  }
 
   async function save() {
     setBusy(true)
     try {
-      await api("/api/panel/accounts", { method: "PATCH", body: { id: account.id, rights: rightsFrom(draft) } })
+      await api("/api/panel/accounts", { method: "PATCH", body: { id: account.id, rights: rightsFrom(draft, account) } })
       toast.success(`Rights saved for ${account.username}`)
       onChanged()
     } catch (error) {
@@ -134,6 +143,7 @@ function AccountDetail({ account, onChanged }: { account: Account; onChanged: ()
     try {
       await api("/api/panel/accounts", { method: "DELETE", body: { id: account.id } })
       toast.success("Account deleted")
+      onBack()
       onChanged()
     } catch (error) {
       toast.error(errorMessage(error))
@@ -141,115 +151,95 @@ function AccountDetail({ account, onChanged }: { account: Account; onChanged: ()
   }
 
   return (
-    <Card className="gap-0 py-0">
-      <CardHeader className="gap-3 border-b py-6">
-        <div className="flex items-center gap-4">
-          <Avatar className="size-12">
-            <AvatarFallback>{initials(account.username)}</AvatarFallback>
-          </Avatar>
-          <div className="grid gap-1">
-            <CardTitle className="flex items-center gap-2 text-xl">
-              {account.username} {owner && <Crown className="size-4 text-warning" />}
-            </CardTitle>
-            <CardDescription className="flex flex-wrap items-center gap-1.5">
-              <StatusBadge tone={roleTone(account.role)}>{roleLabel(account.role)}</StatusBadge>
-              <span>joined {fmtDate(account.created)}</span>
-            </CardDescription>
+    <div className="grid gap-6">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="outline" onClick={onBack}>
+          <ArrowLeft data-icon="inline-start" /> All accounts
+        </Button>
+        {!owner && (
+          <div className="ml-auto flex flex-wrap gap-2">
+            {account.role === "moderator" && (
+              <Button variant="outline" onClick={() => void clear()}>
+                Clear all rights
+              </Button>
+            )}
+            <Button variant="destructive" onClick={() => void remove()}>
+              Delete account
+            </Button>
           </div>
-        </div>
-        <div className="flex items-center gap-2 text-sm text-muted-foreground">
-          <Link2 className="size-4" />
-          {account.pid || account.fc ? (
-            <span>
-              {account.name || "Linked profile"} <span className="font-mono text-xs">{[account.fc && `FC ${account.fc}`, account.pid && `PID ${account.pid}`].filter(Boolean).join(" · ")}</span>
-            </span>
-          ) : (
-            "No console linked"
-          )}
-        </div>
-      </CardHeader>
-      <CardContent className="grid gap-6 py-6">
-        {owner ? (
-          <Empty className="border">
-            <EmptyHeader>
-              <EmptyTitle className="flex items-center gap-2">
-                <ShieldCheck className="size-4" /> All rights
-              </EmptyTitle>
-              <EmptyDescription>The owner always has every right. This cannot be changed.</EmptyDescription>
-            </EmptyHeader>
-          </Empty>
-        ) : (
-          <>
-            <div className="grid gap-6 md:grid-cols-2">
-              {RIGHT_GROUPS.map((group) => (
-                <section key={group.title} className="grid content-start gap-3">
-                  <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{group.title}</h3>
-                  {group.items.map((item) => (
-                    <div key={item.id} className="grid gap-2">
-                      <Field orientation="horizontal" className="justify-between">
-                        <FieldContent>
-                          <FieldLabel htmlFor={`sw-${item.id}`} className="font-normal">
-                            {item.label}
-                          </FieldLabel>
-                        </FieldContent>
-                        <Switch
-                          id={`sw-${item.id}`}
-                          checked={!!draft.items[item.id]}
-                          onCheckedChange={(on) => setDraft((d) => ({ items: { ...d.items, [item.id]: on }, logs: item.logsToggle && !on ? [] : item.logsToggle && on && !d.logs.length ? LOG_TYPES.map((t) => t.key) : d.logs }))}
-                        />
-                      </Field>
-                      {item.logsToggle && draft.items[item.id] && (
-                        <ToggleGroup type="multiple" variant="outline" size="sm" value={draft.logs} onValueChange={(logs) => setDraft((d) => ({ ...d, logs }))} className="flex-wrap justify-start">
-                          {LOG_TYPES.map((t) => (
-                            <ToggleGroupItem key={t.key} value={t.key} className="px-2 text-xs">
-                              {t.label}
-                            </ToggleGroupItem>
-                          ))}
-                        </ToggleGroup>
-                      )}
-                    </div>
-                  ))}
-                </section>
-              ))}
-            </div>
-            <Separator />
-            <section className="grid gap-3">
-              <h3 className="text-xs font-medium tracking-wide text-destructive uppercase">Danger zone</h3>
-              <div className="flex flex-wrap gap-2">
-                {account.role === "moderator" && (
-                  <Button variant="outline" size="sm" onClick={() => void clear()}>
-                    <Eraser data-icon="inline-start" /> Clear all rights
-                  </Button>
-                )}
-                <Button variant="destructive" size="sm" onClick={() => void remove()}>
-                  <Trash2 data-icon="inline-start" /> Delete account
-                </Button>
-              </div>
-            </section>
-          </>
         )}
-      </CardContent>
-      {!owner && (
-        <div className={cn("sticky bottom-0 flex items-center gap-3 rounded-b-xl border-t bg-card/95 px-6 py-3 backdrop-blur transition-opacity", !dirty && "opacity-60")}>
-          <span className="text-sm text-muted-foreground">{dirty ? "Unsaved changes" : "All changes saved"}</span>
-          <div className="ml-auto flex gap-2">
-            <Button variant="ghost" size="sm" disabled={!dirty || busy} onClick={() => setDraft(draftFrom(account))}>
-              Reset
-            </Button>
-            <Button size="sm" disabled={!dirty || busy} onClick={() => void save()}>
-              {busy && <Spinner />} Save rights
-            </Button>
-          </div>
-        </div>
-      )}
-    </Card>
+      </div>
+      <FormSections>
+        <FormSection title={account.username} description={roleLabel(account.role)}>
+          <dl className="grid gap-4 text-sm sm:grid-cols-3">
+            <div>
+              <dt className="text-muted-foreground">Joined</dt>
+              <dd className="mt-1">{fmtDate(account.created)}</dd>
+            </div>
+            <div className="sm:col-span-2">
+              <dt className="text-muted-foreground">Game profile</dt>
+              <dd className="mt-1">
+                {account.pid || account.fc ? (
+                  <>
+                    {account.name && <span className="mb-1 block">{account.name}</span>}
+                    <PlayerCodes fc={account.fc} pid={account.pid} />
+                  </>
+                ) : (
+                  "No console linked"
+                )}
+              </dd>
+            </div>
+          </dl>
+        </FormSection>
+        {owner ? (
+          <FormSection title="Rights">
+            <p className="text-sm">The owner can do everything. This cannot be changed.</p>
+          </FormSection>
+        ) : (
+          RIGHT_GROUPS.map((group) => (
+            <FormSection key={group.title} title={group.title} description={group.description}>
+              <FieldGroup className="gap-4">
+                {group.items.map((item) => (
+                  <div key={item.id} className="grid gap-3">
+                    <Field orientation="horizontal">
+                      <Checkbox id={`right-${item.id}`} checked={!!draft.items[item.id]} onCheckedChange={(on) => toggle(item, on === true)} />
+                      <FieldContent>
+                        <FieldLabel htmlFor={`right-${item.id}`}>{item.label}</FieldLabel>
+                        {item.hint && <FieldDescription>{item.hint}</FieldDescription>}
+                      </FieldContent>
+                    </Field>
+                    {item.logsToggle && draft.items[item.id] && (
+                      <fieldset className="grid gap-x-4 gap-y-2 pl-7 sm:grid-cols-2 lg:grid-cols-3">
+                        <legend className="sr-only">Log categories</legend>
+                        {LOG_TYPES.map((t) => (
+                          <Label key={t.key} className="font-normal">
+                            <Checkbox checked={draft.logs.includes(t.key)} onCheckedChange={(on) => setDraft((d) => ({ ...d, logs: on === true ? [...d.logs, t.key] : d.logs.filter((key) => key !== t.key) }))} />
+                            {t.label}
+                          </Label>
+                        ))}
+                      </fieldset>
+                    )}
+                  </div>
+                ))}
+              </FieldGroup>
+            </FormSection>
+          ))
+        )}
+      </FormSections>
+      {!owner && <SaveBar dirty={dirty} what={`the rights of ${account.username}`} busy={busy} onSave={() => void save()} onReset={() => setDraft(draftFrom(account))} />}
+    </div>
   )
 }
 
+const rightsText = (account: Account) => (account.role === "owner" ? "Everything" : count(rightsCount(account), "right"))
+
 export function TeamSection() {
   const [accounts, setAccounts] = useState<Account[] | null>(null)
+  const [error, setError] = useState("")
   const [selected, setSelected] = useState<number | null>(null)
+  const leave = useLeave()
   const [query, setQuery] = useState("")
+  const [role, setRole] = useState<Account["role"] | "all">("all")
   const [creating, setCreating] = useState(false)
 
   const load = useCallback(async () => {
@@ -258,10 +248,9 @@ export function TeamSection() {
       const order = { owner: 0, moderator: 1, player: 2 }
       rows.sort((a, b) => order[a.role] - order[b.role] || a.username.localeCompare(b.username))
       setAccounts(rows)
-      setSelected((cur) => (cur && rows.some((a) => a.id === cur) ? cur : (rows.find((a) => a.role !== "owner")?.id ?? rows[0]?.id ?? null)))
-    } catch (error) {
-      toast.error(errorMessage(error))
-      setAccounts([])
+      setError("")
+    } catch (err) {
+      setError(errorMessage(err))
     }
   }, [])
   useEffect(() => {
@@ -269,63 +258,100 @@ export function TeamSection() {
   }, [load])
   useLiveArea("accounts", () => void load())
 
-  const visible = (accounts ?? []).filter((a) => !query.trim() || a.username.toLowerCase().includes(query.trim().toLowerCase()))
-  const current = accounts?.find((a) => a.id === selected)
-  const moderators = accounts?.filter((a) => a.role === "moderator").length ?? 0
-
-  return (
-    <div className="grid gap-4 lg:grid-cols-[320px_1fr]">
-      <Card className="h-fit gap-0 py-0">
-        <CardHeader className="gap-2 border-b p-3">
-          <div className="flex gap-2">
-            <SearchInput value={query} onChange={setQuery} placeholder="Find account" className="sm:w-full" />
-            <Button size="icon" onClick={() => setCreating(true)} aria-label="New moderator">
-              <Plus />
+  const visible = useMemo(() => (accounts ?? []).filter((a) => role === "all" || a.role === role), [accounts, role])
+  const columns = useMemo<ColumnDef<Account>[]>(
+    () => [
+      {
+        accessorKey: "username",
+        header: "Account",
+        cell: ({ row }) => (
+          <span className="flex items-center gap-3 font-medium">
+            <UserAvatar name={row.original.username} className="size-8" /> {row.original.username}
+          </span>
+        ),
+      },
+      { accessorKey: "role", header: "Role", cell: ({ row }) => roleLabel(row.original.role) },
+      { id: "rights", header: "Rights", accessorFn: (a) => (a.role === "owner" ? 99 : rightsCount(a)), cell: ({ row }) => <span className="text-muted-foreground">{rightsText(row.original)}</span> },
+      {
+        id: "profile",
+        header: "Game profile",
+        accessorFn: (a) => a.name || a.fc || "",
+        cell: ({ row: { original: a } }) =>
+          a.pid || a.fc ? (
+            <>
+              {a.name && <span className="block">{a.name}</span>}
+              <PlayerCodeText fc={a.fc} pid={a.pid} />
+            </>
+          ) : (
+            <span className="text-muted-foreground">None</span>
+          ),
+      },
+      { accessorKey: "created", header: "Joined", cell: ({ row }) => <span className="text-muted-foreground">{fmtDate(row.original.created)}</span> },
+      {
+        id: "actions",
+        header: () => <span className="sr-only">Actions</span>,
+        enableSorting: false,
+        cell: ({ row }) => (
+          <div className="text-right">
+            <Button size="sm" variant="outline" aria-label={`Edit ${row.original.username}`} onClick={() => setSelected(row.original.id)}>
+              Edit
             </Button>
           </div>
-        </CardHeader>
-        <div className="scrollbar-thin overflow-y-auto overscroll-contain lg:max-h-[calc(100svh-14rem)]">
-          <div className="grid gap-0.5 p-1.5">
-            {!accounts
-              ? Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-14" />)
-              : visible.map((a) => (
-                  <button
-                    key={a.id}
-                    type="button"
-                    onClick={() => setSelected(a.id)}
-                    className={cn("flex items-center gap-3 rounded-lg px-3 py-2.5 text-left hover:bg-muted/60", selected === a.id && "bg-muted")}
-                  >
-                    <Avatar className="size-9">
-                      <AvatarFallback className="text-xs">{initials(a.username)}</AvatarFallback>
-                    </Avatar>
-                    <div className="grid min-w-0 flex-1">
-                      <span className="truncate text-sm font-medium">{a.username}</span>
-                      <span className="truncate text-xs text-muted-foreground">{a.role === "owner" ? "All rights" : `${rightsSummary(a).length} rights`}</span>
-                    </div>
-                    <StatusBadge tone={roleTone(a.role)}>{roleLabel(a.role)}</StatusBadge>
-                  </button>
-                ))}
-          </div>
-        </div>
-        <div className="border-t p-3 text-xs text-muted-foreground">
-          {accounts?.length ?? 0} accounts · <Badge variant="outline">{moderators} moderator{moderators === 1 ? "" : "s"}</Badge>
-        </div>
-      </Card>
-      {current ? (
-        <AccountDetail key={current.id} account={current} onChanged={() => void load()} />
-      ) : (
-        <Card>
-          <CardContent>
-            <Empty>
-              <EmptyHeader>
-                <EmptyTitle>Select an account</EmptyTitle>
-                <EmptyDescription>Pick an account to review its rights.</EmptyDescription>
-              </EmptyHeader>
-            </Empty>
-          </CardContent>
-        </Card>
-      )}
+        ),
+      },
+    ],
+    [],
+  )
+
+  if (error && !accounts) return <LoadError title="The accounts could not be loaded" message={error} onRetry={() => void load()} />
+
+  const current = accounts?.find((a) => a.id === selected)
+  // The list only comes back once the changes are saved or given up.
+  if (current) return <AccountPage key={current.id} account={current} onBack={() => void leave().then((ok) => ok && setSelected(null))} onChanged={() => void load()} />
+
+  return (
+    <>
+      <DataTable
+        noun="account"
+        columns={columns}
+        data={visible}
+        loading={!accounts}
+        getRowId={(a) => String(a.id)}
+        filterFn={(a, text) => [a.username, a.name, a.fc, a.pid].some((value) => String(value ?? "").toLowerCase().includes(text))}
+        emptyTitle="No accounts"
+        search={{ value: query, onChange: setQuery, placeholder: "Find account" }}
+        onRowClick={(a) => setSelected(a.id)}
+        renderCard={(a) => (
+          <span className="flex items-center gap-3">
+            <UserAvatar name={a.username} className="size-9" />
+            <span className="grid min-w-0 text-sm">
+              <span className="truncate font-medium">{a.username}</span>
+              <span className="text-muted-foreground">
+                {roleLabel(a.role)} · {rightsText(a)}
+              </span>
+            </span>
+          </span>
+        )}
+        filters={
+          <>
+            <Button className="sm:order-last" onClick={() => setCreating(true)}>
+              <UserPlus data-icon="inline-start" /> New moderator
+            </Button>
+            <FilterSelect
+              label="Role"
+              value={role}
+              onChange={setRole}
+              options={[
+                { value: "all", label: "All roles" },
+                { value: "owner", label: roleLabel("owner") },
+                { value: "moderator", label: roleLabel("moderator") },
+                { value: "player", label: roleLabel("player") },
+              ]}
+            />
+          </>
+        }
+      />
       <NewModeratorDialog open={creating} onClose={() => setCreating(false)} onCreated={() => void load()} />
-    </div>
+    </>
   )
 }

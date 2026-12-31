@@ -2,6 +2,7 @@ package database
 
 import (
 	"dwc-server-advanced/common"
+	"dwc-server-advanced/logging"
 	"errors"
 	"math/rand"
 	"strconv"
@@ -18,7 +19,12 @@ const (
 		firstname = CASE WHEN $3 THEN $2 ELSE firstname END,
 		lastname = CASE WHEN $5 THEN $4 ELSE lastname END,
 		open_host = CASE WHEN $7 AND COALESCE(right_open_host, true) THEN $6 ELSE open_host END,
-		open_host_mode = CASE WHEN $7 AND COALESCE(right_open_host, true) THEN (CASE WHEN $6 THEN 'blacklist' ELSE 'disabled' END) ELSE open_host_mode END
+		open_host_mode = CASE
+			WHEN NOT ($7 AND COALESCE(right_open_host, true)) THEN open_host_mode
+			WHEN NOT $6 THEN 'disabled'
+			WHEN open_host_mode = 'whitelist' THEN open_host_mode
+			ELSE 'blacklist'
+		END
 		WHERE profile_id = $1`
 	UpdateUserProfileID             = `UPDATE users SET profile_id = $3 WHERE user_id = $1 AND gsbrcd = $2`
 	UpdateUserNGDeviceID            = `UPDATE users SET ng_device_id = $2 WHERE profile_id = $1`
@@ -185,7 +191,8 @@ func (c *Connection) UpdateProfile(user *User, data map[string]string) {
 
 	_, err := c.pool.Exec(c.ctx, UpdateUserTable, user.ProfileId, firstName, firstNameExists, lastName, lastNameExists, openHostBool, openHostExists)
 	if err != nil {
-		panic(err)
+		logging.Error("DATABASE", "Failed to update profile", strconv.FormatUint(uint64(user.ProfileId), 10)+":", err)
+		return
 	}
 
 	if firstNameExists {
@@ -196,12 +203,13 @@ func (c *Connection) UpdateProfile(user *User, data map[string]string) {
 		user.LastName = lastName
 	}
 
-	if openHostExists {
+	if openHostExists && user.RightOpenHost {
 		user.OpenHost = openHostBool
-		if openHostBool {
-			user.OpenHostMode = OpenHostModeBlacklist
-		} else {
+		if !openHostBool {
 			user.OpenHostMode = OpenHostModeDisabled
+		} else if user.OpenHostMode != OpenHostModeWhitelist {
+			// The game only knows on and off, a whitelist set on the site stays
+			user.OpenHostMode = OpenHostModeBlacklist
 		}
 	}
 }

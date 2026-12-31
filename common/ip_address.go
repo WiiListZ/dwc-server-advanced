@@ -1,36 +1,33 @@
 package common
 
 import (
+	"encoding/binary"
+	"net/netip"
 	"strconv"
-	"strings"
 )
 
+// parseIPv4 reads "1.2.3.4" or "1.2.3.4:5678". Consoles only know IPv4, so
+// anything else, IPv6 included, is reported as the zero address instead of
+// taking the server down.
+func parseIPv4(address string) ([4]byte, uint16) {
+	var ip netip.Addr
+	var port uint16
+	if addrPort, err := netip.ParseAddrPort(address); err == nil {
+		ip, port = addrPort.Addr(), addrPort.Port()
+	} else if ip, err = netip.ParseAddr(address); err != nil {
+		return [4]byte{}, 0
+	}
+
+	ip = ip.Unmap()
+	if !ip.Is4() {
+		return [4]byte{}, port
+	}
+	return ip.As4(), port
+}
+
 func IPFormatToInt(ip string) (int32, uint16) {
-	port := 0
-
-	if strings.Contains(ip, ":") {
-		ipSplit := strings.Split(ip, ":")
-
-		var err error
-		port, err = strconv.Atoi(ipSplit[1])
-		if err != nil {
-			panic(err)
-		}
-
-		ip = ipSplit[0]
-	}
-
-	var intIP int
-	for i, s := range strings.Split(ip, ".") {
-		val, err := strconv.Atoi(s)
-		if err != nil {
-			panic(err)
-		}
-
-		intIP |= val << (24 - i*8)
-	}
-
-	return int32(intIP), uint16(port)
+	bytes, port := parseIPv4(ip)
+	return int32(binary.BigEndian.Uint32(bytes[:])), port
 }
 
 func IPFormatNoPortToInt(ip string) int32 {
@@ -53,22 +50,10 @@ func IPFormatToStringLE(ip string) (string, string) {
 	return strconv.FormatInt(int64(intIP), 10), strconv.FormatUint(uint64(intPort), 10)
 }
 
+// IPFormatBytes returns the four bytes of an IPv4 address in network order.
 func IPFormatBytes(ip string) []byte {
-	if strings.Contains(ip, ":") {
-		ip = strings.Split(ip, ":")[0]
-	}
-
-	var bytes []byte
-	for _, s := range strings.Split(ip, ".") {
-		val, err := strconv.Atoi(s)
-		if err != nil {
-			panic(err)
-		}
-
-		bytes = append(bytes, byte(val))
-	}
-
-	return bytes
+	bytes, _ := parseIPv4(ip)
+	return bytes[:]
 }
 
 var (
@@ -97,7 +82,6 @@ var (
 	}
 )
 
-// TODO: Test this
 func IsReservedIP(ip int32) bool {
 	for _, reserved := range reservedIPList {
 		rMask := 32 - reserved.mask

@@ -2,12 +2,12 @@ package nas
 
 import (
 	"bufio"
-	"dwc-server-advanced/common"
 	"dwc-server-advanced/logging"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/logrusorgru/aurora/v3"
@@ -58,16 +58,23 @@ func listenAndServe() {
 	logging.Notice("NAS", "Starting HTTP server on", aurora.BrightCyan(server.Addr))
 
 	l, err := net.Listen("tcp", server.Addr)
-	common.ShouldNotError(err)
+	if err != nil {
+		// Without this port neither the games nor the web panel can work
+		logging.Error("NAS", "Cannot start the HTTP server on", aurora.BrightCyan(server.Addr).String()+":", err)
+		logging.Error("NAS", "Check that no other program uses this port and that the server may open it")
+		os.Exit(1)
+	}
 	listener := &httpListener{Listener: l}
 
 	defer func() {
-		common.ShouldNotError(listener.Close())
+		// Already closed after a regular shutdown
+		_ = listener.Close()
 	}()
 
 	err = server.Serve(listener)
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		panic(err)
+		logging.Error("NAS", "HTTP server stopped:", err)
+		os.Exit(1)
 	}
 }
 
@@ -113,7 +120,8 @@ func listenAndServeTLS() {
 	listener := &tlsListener{Listener: l}
 
 	defer func() {
-		common.ShouldNotError(listener.Close())
+		// Already closed after a regular shutdown
+		_ = listener.Close()
 	}()
 
 	err = tlsServer.Serve(listener)
@@ -122,11 +130,36 @@ func listenAndServeTLS() {
 	}
 }
 
+// maxHTTPLine and maxHTTPHeader keep a client from filling the memory with a
+// line, or a header, that never ends.
+const (
+	maxHTTPLine   = 64 << 10
+	maxHTTPHeader = 256 << 10
+)
+
+var errHTTPHeaderTooLong = errors.New("HTTP header too long")
+
+// readHTTPLine reads one line, including its line break.
+func readHTTPLine(r *bufio.Reader) (string, error) {
+	var line []byte
+	for {
+		part, err := r.ReadSlice('\n')
+		line = append(line, part...)
+		if len(line) > maxHTTPLine {
+			return "", errHTTPHeaderTooLong
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return string(line), err
+	}
+}
+
 // filterDuplicateHost wraps a net.Conn and filters out duplicate Host headers from the HTTP request,
 // making the invalid requests sent by DWC acceptable to the standard library's HTTP server.
 func filterDuplicateHost(w *io.PipeWriter, r *bufio.Reader) error {
 	// Read the first line of the HTTP request
-	line, err := r.ReadString('\n')
+	line, err := readHTTPLine(r)
 	_, errPipe := w.Write([]byte(line))
 	if err != nil || errPipe != nil {
 		if errPipe != nil {
@@ -142,8 +175,16 @@ func filterDuplicateHost(w *io.PipeWriter, r *bufio.Reader) error {
 
 	// Iterate through the HTTP headers and remove any duplicate Host headers
 	hostSeen := false
+	headerSize := 0
 	for errPipe == nil {
-		line, err = r.ReadString('\n')
+		line, err = readHTTPLine(r)
+		if errors.Is(err, errHTTPHeaderTooLong) {
+			return err
+		}
+		headerSize += len(line)
+		if headerSize > maxHTTPHeader {
+			return errHTTPHeaderTooLong
+		}
 		if err != nil || line == "\r\n" || line == "\n" {
 			_, errPipe = w.Write([]byte(line))
 			break

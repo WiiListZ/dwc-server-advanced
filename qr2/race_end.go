@@ -5,36 +5,53 @@ import (
 	"dwc-server-advanced/logging"
 	"strconv"
 	"time"
-
-	"github.com/logrusorgru/aurora/v3"
 )
 
-// MKWRaceEndModeAuto sends the WWFC race-end command to clients that run the
-// payload and SC_CLOSE_CL to the others. Payload clients that do not confirm
-// the end within mkwRaceEndFallbackDelay get SC_CLOSE_CL too.
+// MKWRaceEndModeAuto ends the race inside the game: clients that run the
+// payload get the WWFC race-end command and finish. The game then ends the race
+// of everyone else by itself, 30 seconds after the first player finished, and
+// the whole room goes on to the next course selection. No link is ever closed.
 const MKWRaceEndModeAuto = "auto"
 
+// The command travels over UDP, so it is sent again to clients that stay silent.
+const mkwRaceEndMaxResends = 5
+
 var (
-	mkwRaceEndFallbackDelay = 20 * time.Second
-	mkwRaceEndStatusTTL     = 3 * time.Minute
+	mkwRaceEndResendDelay = 3 * time.Second
+	mkwRaceEndStatusTTL   = 3 * time.Minute
 )
+
+// Whether End race can work in a Mario Kart Wii room right now.
+const (
+	mkwRaceEndReady     = "ready"
+	mkwRaceEndNoPayload = "no_payload"
+)
+
+const errNoPayloadInRoom = "nobody in this room runs the payload, so the race can only end by itself"
 
 // MKWRaceEndStatus describes the last race-end request of a room.
 type MKWRaceEndStatus struct {
-	Requested  time.Time `json:"requested"`
-	Mode       string    `json:"mode"`
-	Payload    int       `json:"payload"`
-	Disconnect int       `json:"disconnect"`
-	Finished   int       `json:"finished"`
-	Fallback   bool      `json:"fallback"`
+	Requested time.Time `json:"requested"`
+	Mode      string    `json:"mode"`
+	// Payload counts the players the race-end command was sent to.
+	Payload int `json:"payload"`
+	// Waiting counts the players without the payload, whose race the game ends.
+	Waiting    int `json:"waiting"`
+	Disconnect int `json:"disconnect"`
+	// Finished counts the payload players whose own race has ended.
+	Finished int `json:"finished"`
+	// Ended is set when a console reports that the race is over for everyone.
+	Ended bool `json:"ended"`
 	// Results holds the last result each payload client reported, by profile ID.
 	Results map[string]string `json:"results,omitempty"`
 }
 
 type mkwRaceEndRequest struct {
 	status MKWRaceEndStatus
-	// pending holds the payload clients that have not confirmed the end yet.
-	pending map[uint32]bool
+	// silent holds the payload clients that have not reported anything yet.
+	silent map[uint32]bool
+	// finished holds the payload clients whose own race has ended.
+	finished map[uint32]bool
 }
 
 func sessionHasPayload(profileID uint32) bool {
@@ -42,142 +59,114 @@ func sessionHasPayload(profileID uint32) bool {
 	return login != nil && login.PayloadFeatures
 }
 
-// buildCloseLinksMessagesLocked tells each receiver to close its links to
-// every other participant. A player left alone in a race has it ended by the
-// game, which works on clients without the payload.
-func buildCloseLinksMessagesLocked(sender *Session, participants []mkwRaceEndCommandTarget, receivers []mkwRaceEndCommandTarget) []queuedServerMatchMessage {
-	messages := []queuedServerMatchMessage{}
-	for _, receiver := range receivers {
-		closeProfileIDs := make([]uint32, 0, len(participants))
-		for _, participant := range participants {
-			if participant.profileID != receiver.profileID {
-				closeProfileIDs = append(closeProfileIDs, participant.profileID)
-			}
-		}
-		if len(closeProfileIDs) == 0 {
-			continue
-		}
-
-		message, ok := buildServerMatchCommandMessageLocked(sender, common.MatchServerCloseClient, common.MatchCommandData{
-			Version: 90,
-			ServerCloseClient: &common.MatchCommandDataServerCloseClient{
-				ProfileIDs: closeProfileIDs,
-			},
-		})
-		if !ok {
-			continue
-		}
-		messages = append(messages, queuedServerMatchMessage{receiver: receiver.session, message: message})
+// mkwRaceEndSupportLocked returns mkwRaceEndReady, mkwRaceEndNoPayload, or ""
+// when no race is running.
+func mkwRaceEndSupportLocked(group *Group) string {
+	if group == nil || group.GameName != "mariokartwii" {
+		return ""
 	}
-	return messages
+
+	hostID := ""
+	if group.server != nil {
+		hostID = group.server.Data["dwc_pid"]
+	}
+	hasPayload, hostHasPayload := false, false
+	_, targets := mkwRaceEndCommandParticipantsLocked(group)
+	for _, target := range targets {
+		if sessionHasPayload(target.profileID) {
+			hasPayload = true
+			hostHasPayload = hostHasPayload || target.session.Data["dwc_pid"] == hostID
+		}
+	}
+
+	switch {
+	case !hasPayload:
+		return mkwRaceEndNoPayload
+	// Only the host reports the start of a race. When it cannot, the payload
+	// clients are asked anyway, and answer if they are not in a race.
+	case mkwRaceActive(group) || !hostHasPayload:
+		return mkwRaceEndReady
+	default:
+		return ""
+	}
 }
 
-// buildMKWRaceAutoEndMessagesLocked splits the room into payload clients,
-// which get the WWFC race-end command, and the others, which get SC_CLOSE_CL.
-func buildMKWRaceAutoEndMessagesLocked(group *Group) ([]queuedServerMatchMessage, []uint32, []uint32) {
+// buildMKWRacePayloadEndMessagesLocked addresses the WWFC race-end command to
+// the players that run the payload. A non-nil only limits it to those players.
+// It returns the players it is sent to and the number of players without the
+// payload.
+func buildMKWRacePayloadEndMessagesLocked(group *Group, only map[uint32]bool) (messages []queuedServerMatchMessage, payloadIDs []uint32, others int) {
 	if group == nil || group.GameName != "mariokartwii" {
-		return nil, nil, nil
+		return nil, nil, 0
 	}
 
 	sender, targets := mkwRaceEndCommandParticipantsLocked(group)
-	if sender == nil || len(targets) == 0 {
-		return nil, nil, nil
+	if sender == nil {
+		return nil, nil, 0
+	}
+	message, ok := buildServerMatchCommandMessageLocked(sender, common.MatchWWFCMKWRaceEnd, common.MatchCommandData{Version: 90})
+	if !ok {
+		return nil, nil, 0
 	}
 
-	payloadTargets := []mkwRaceEndCommandTarget{}
-	vanillaTargets := []mkwRaceEndCommandTarget{}
 	for _, target := range targets {
-		if sessionHasPayload(target.profileID) {
-			payloadTargets = append(payloadTargets, target)
-		} else {
-			vanillaTargets = append(vanillaTargets, target)
+		if !sessionHasPayload(target.profileID) {
+			others++
+			continue
 		}
-	}
-
-	messages := []queuedServerMatchMessage{}
-	payloadIDs := []uint32{}
-	if len(payloadTargets) > 0 {
-		message, ok := buildServerMatchCommandMessageLocked(sender, common.MatchWWFCMKWRaceEnd, common.MatchCommandData{Version: 90})
-		if ok {
-			for _, target := range payloadTargets {
-				messages = append(messages, queuedServerMatchMessage{receiver: target.session, message: message})
-				payloadIDs = append(payloadIDs, target.profileID)
-			}
+		if only != nil && !only[target.profileID] {
+			continue
 		}
+		messages = append(messages, queuedServerMatchMessage{receiver: target.session, message: message})
+		payloadIDs = append(payloadIDs, target.profileID)
 	}
-
-	closeMessages := buildCloseLinksMessagesLocked(sender, targets, vanillaTargets)
-	messages = append(messages, closeMessages...)
-	vanillaIDs := []uint32{}
-	for _, target := range vanillaTargets {
-		vanillaIDs = append(vanillaIDs, target.profileID)
-	}
-	if len(closeMessages) == 0 {
-		vanillaIDs = nil
-	}
-
-	return messages, payloadIDs, vanillaIDs
+	return messages, payloadIDs, others
 }
 
-func startMKWRaceEndRequestLocked(group *Group, mode string, payloadIDs []uint32, disconnectIDs []uint32) *mkwRaceEndRequest {
+func startMKWRaceEndRequestLocked(group *Group, mode string, payloadIDs []uint32, waiting int, disconnected int) *mkwRaceEndRequest {
 	request := &mkwRaceEndRequest{
 		status: MKWRaceEndStatus{
 			Requested:  time.Now().UTC(),
 			Mode:       mode,
 			Payload:    len(payloadIDs),
-			Disconnect: len(disconnectIDs),
+			Waiting:    waiting,
+			Disconnect: disconnected,
 			Results:    map[string]string{},
 		},
-		pending: map[uint32]bool{},
+		silent:   map[uint32]bool{},
+		finished: map[uint32]bool{},
 	}
 	for _, profileID := range payloadIDs {
-		request.pending[profileID] = true
+		request.silent[profileID] = true
 	}
 	group.mkwRaceEnd = request
 	return request
 }
 
-func scheduleMKWRaceEndFallback(group *Group, request *mkwRaceEndRequest) {
-	time.AfterFunc(mkwRaceEndFallbackDelay, func() {
-		runMKWRaceEndFallback(group, request)
+func scheduleMKWRaceEndResend(group *Group, request *mkwRaceEndRequest, left int) {
+	if left <= 0 {
+		return
+	}
+	time.AfterFunc(mkwRaceEndResendDelay, func() {
+		if resendMKWRaceEnd(group, request) > 0 {
+			scheduleMKWRaceEndResend(group, request, left-1)
+		}
 	})
 }
 
-// runMKWRaceEndFallback closes the links of payload clients that did not
-// confirm the race end in time.
-func runMKWRaceEndFallback(group *Group, request *mkwRaceEndRequest) {
+// resendMKWRaceEnd sends the command again to the payload clients that have not
+// reported anything, and returns how many there are. Clients that did answer are
+// left out: a repeated command makes older payloads start over.
+func resendMKWRaceEnd(group *Group, request *mkwRaceEndRequest) int {
 	mutex.Lock()
-	if groups[group.GroupName] != group || group.mkwRaceEnd != request || len(request.pending) == 0 {
+	if groups[group.GroupName] != group || group.mkwRaceEnd != request || request.status.Ended || len(request.silent) == 0 {
 		mutex.Unlock()
-		return
+		return 0
 	}
-
-	sender, targets := mkwRaceEndCommandParticipantsLocked(group)
-	receivers := []mkwRaceEndCommandTarget{}
-	for _, target := range targets {
-		if request.pending[target.profileID] {
-			receivers = append(receivers, target)
-		}
-	}
-	messages := []queuedServerMatchMessage{}
-	if sender != nil {
-		messages = buildCloseLinksMessagesLocked(sender, targets, receivers)
-	}
-	request.status.Fallback = true
-	request.status.Disconnect += len(messages)
-	request.pending = map[uint32]bool{}
-	roomID := group.GroupName
+	messages, _, _ := buildMKWRacePayloadEndMessagesLocked(group, request.silent)
 	mutex.Unlock()
 
-	if len(messages) == 0 {
-		return
-	}
-	logging.Notice("QR2", "Race end not confirmed in room", aurora.Cyan(roomID), "- closing peer links of", aurora.Cyan(len(messages)), "players")
-	logging.Event("matchmaking_room_game_end_fallback", map[string]any{
-		"room_id":      roomID,
-		"disconnected": len(messages),
-	})
-	sendQueuedServerMatchMessages(messages)
+	return sendQueuedServerMatchMessages(messages)
 }
 
 // ProcessMKWRaceEndReport records the result a payload client reports for a
@@ -197,9 +186,18 @@ func ProcessMKWRaceEndReport(profileID uint32, result string) {
 	}
 
 	request.status.Results[strconv.FormatUint(uint64(profileID), 10)] = result
-	if result == "finished" && request.pending[profileID] {
-		delete(request.pending, profileID)
-		request.status.Finished++
+	delete(request.silent, profileID)
+	switch result {
+	// "native_timeout" is what payloads before "race_decided" report.
+	case "race_decided", "native_timeout", "finished":
+		if !request.finished[profileID] {
+			request.finished[profileID] = true
+			request.status.Finished++
+		}
+	}
+	if result == "finished" && !request.status.Ended {
+		request.status.Ended = true
+		endMKWRaceTrackingLocked(group)
 	}
 	roomID := group.GroupName
 	mutex.Unlock()
@@ -209,6 +207,18 @@ func ProcessMKWRaceEndReport(profileID uint32, result string) {
 		"profile_id": profileID,
 		"result":     result,
 	})
+}
+
+// endMKWRaceTrackingLocked logs the current race and puts the room back to
+// course selection in the server's own records.
+func endMKWRaceTrackingLocked(group *Group) {
+	if !mkwRaceActive(group) {
+		return
+	}
+	if matchLog, ok := panelMatchLogFromGroupLocked(group); ok {
+		go recordPanelMatchLog(matchLog, true)
+	}
+	markMKWRaceEndedLocked(group)
 }
 
 // mkwRaceEndStatusLocked returns a copy of the room's recent race-end status.

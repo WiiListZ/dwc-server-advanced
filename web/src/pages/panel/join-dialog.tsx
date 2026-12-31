@@ -1,12 +1,9 @@
 import { useEffect, useState } from "react"
 import { toast } from "sonner"
 
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
-import { Input } from "@/components/ui/input"
-import { Spinner } from "@/components/ui/spinner"
+import { FormDialog } from "@/components/form-dialog"
 import { errorMessage, post } from "@/lib/api"
+import { PlayerField } from "@/pages/panel/action-dialogs"
 import { usePanel } from "@/pages/panel/panel-context"
 
 export type ForceJoin = { identifier: string; roomId: string; expires: string }
@@ -20,8 +17,7 @@ export function JoinRoomDialog({ onStarted }: { onStarted: (join: ForceJoin) => 
     if (joinRoomId !== null) setIdentifier(account.fc || (account.pid ? String(account.pid) : ""))
   }, [joinRoomId, account])
 
-  async function submit(event: React.FormEvent) {
-    event.preventDefault()
+  async function submit() {
     if (!joinRoomId || !identifier.trim()) return
     setBusy(true)
     try {
@@ -38,34 +34,18 @@ export function JoinRoomDialog({ onStarted }: { onStarted: (join: ForceJoin) => 
   }
 
   return (
-    <Dialog open={joinRoomId !== null} onOpenChange={(open) => !open && closeJoinDialog()}>
-      <DialogContent>
-        <form onSubmit={submit} className="grid gap-4">
-          <DialogHeader>
-            <DialogTitle>Join room</DialogTitle>
-            <DialogDescription>For the next 2 minutes, the profile below is pulled into this room when it searches for a match.</DialogDescription>
-          </DialogHeader>
-          <FieldGroup>
-            <Field>
-              <FieldLabel htmlFor="join-room">Room ID</FieldLabel>
-              <Input id="join-room" readOnly value={joinRoomId ?? ""} className="font-mono" />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="join-identifier">Friend code or profile ID</FieldLabel>
-              <Input id="join-identifier" autoFocus required value={identifier} onChange={(e) => setIdentifier(e.target.value)} />
-              {(account.fc || account.pid) && <FieldDescription>Prefilled with your linked profile.</FieldDescription>}
-            </Field>
-          </FieldGroup>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={closeJoinDialog}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={busy || !identifier.trim()}>
-              {busy && <Spinner />} Start 2-minute join
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+    <FormDialog
+      open={joinRoomId !== null}
+      onClose={closeJoinDialog}
+      title={`Join room ${joinRoomId ?? ""}`}
+      description="For the next 2 minutes, this player is pulled into the room when they search for a match."
+      submitLabel="Start"
+      busy={busy}
+      disabled={!identifier.trim()}
+      onSubmit={() => void submit()}
+      className="sm:max-w-md"
+    >
+      <PlayerField value={identifier} onChange={setIdentifier} autoFocus />
+    </FormDialog>
   )
 }

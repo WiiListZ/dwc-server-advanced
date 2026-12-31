@@ -2,7 +2,10 @@ package gpcm
 
 import (
 	"dwc-server-advanced/common"
+	"dwc-server-advanced/logging"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // KickedPlayer describes a session closed by KickDisabledGamePlayers.
@@ -62,7 +65,7 @@ func kickPlayer(profileID uint32, reason string) {
 
 		switch reason {
 		case "banned":
-			errorMessage = WWFCMsgProfileBannedTOSNow
+			errorMessage = WWFCMsgProfileBanned
 
 		case "restricted":
 			errorMessage = WWFCMsgProfileRestrictedNow
@@ -81,7 +84,13 @@ func kickPlayer(profileID uint32, reason string) {
 
 		case "network_error":
 			// No error message
-			common.ShouldNotError(common.CloseConnection(ServerName, session.ConnIndex))
+			logging.EventThrottled(strconv.FormatUint(uint64(profileID), 10), time.Minute, "player_connection_timeout", map[string]any{
+				"profile_id": profileID,
+				"ip_address": addressWithoutPort(session.RemoteAddr),
+				"game_name":  session.GameName,
+				"reason":     "The game stopped answering the matchmaking server",
+			})
+			session.closeConnection()
 			return
 		}
 

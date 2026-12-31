@@ -2,30 +2,46 @@ package common
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
-	"math/rand"
 	"unicode/utf16"
 )
 
-var letterRunes = []rune("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+const (
+	upperLetters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	hexDigits    = "0123456789abcdef"
+)
 
-func RandomString(n int) string {
-	b := make([]rune, n)
-	for i := range b {
-		b[i] = letterRunes[rand.Intn(len(letterRunes))]
+// randomFrom picks n characters of alphabet with a cryptographically secure
+// generator. The result is also used for tokens and API secrets, so it must
+// not be predictable.
+func randomFrom(alphabet string, n int) string {
+	// Bytes at or above limit would favour the first characters.
+	limit := 256 - 256%len(alphabet)
+	out := make([]byte, 0, n)
+	buf := make([]byte, n+n/4+8)
+	for len(out) < n {
+		if _, err := rand.Read(buf); err != nil {
+			panic("no secure random source: " + err.Error())
+		}
+		for _, b := range buf {
+			if int(b) < limit && len(out) < n {
+				out = append(out, alphabet[int(b)%len(alphabet)])
+			}
+		}
 	}
-	return string(b)
+	return string(out)
 }
 
-var hexRunes = []rune("0123456789abcdefabcdef")
+// RandomString returns n random uppercase letters.
+func RandomString(n int) string {
+	return randomFrom(upperLetters, n)
+}
 
+// RandomHexString returns n random lowercase hexadecimal digits.
 func RandomHexString(n int) string {
-	b := make([]rune, n)
-	for i := range b {
-		b[i] = letterRunes[rand.Intn(len(hexRunes))]
-	}
-	return string(b)
+	return randomFrom(hexDigits, n)
 }
 
 func UTF16ToByteArray(wideString []uint16) []byte {

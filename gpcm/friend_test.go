@@ -16,7 +16,7 @@ func TestOpenHostDisabledRemovesTemporaryFriend(t *testing.T) {
 		OpenHostFriendList: []uint32{2},
 	}
 
-	session.openHostDisabledLocked(false)
+	session.openHostDisabledLocked()
 
 	if session.isFriendAdded(2) {
 		t.Fatal("temporary Open Host friend was not removed from FriendList")
@@ -39,7 +39,7 @@ func TestOpenHostDisabledKeepsManualFriend(t *testing.T) {
 		AuthFriendList: []uint32{2},
 	}
 
-	session.openHostDisabledLocked(false)
+	session.openHostDisabledLocked()
 
 	if !session.isFriendAdded(2) {
 		t.Fatal("manual friend was removed from FriendList")

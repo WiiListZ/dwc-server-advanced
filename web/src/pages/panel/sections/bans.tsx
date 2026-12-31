@@ -3,15 +3,15 @@ import { Gavel, Undo2 } from "lucide-react"
 import { useMemo, useState } from "react"
 import { toast } from "sonner"
 
-import { banKindColumn, banPeriodColumn, banReasonColumn, banRemainingColumn, banTargetColumn } from "@/components/ban-columns"
+import { BanCard, banKindColumn, banPeriodColumn, banReasonColumn, banRemainingColumn, banTargetColumn } from "@/components/ban-columns"
 import { useConfirm } from "@/components/confirm"
 import { DataTable } from "@/components/data-table"
-import { BanFilterToggle, SearchInput } from "@/components/filters"
+import { BanFilterSelect } from "@/components/filters"
 import { Button } from "@/components/ui/button"
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { errorMessage, post, type BanRecord } from "@/lib/api"
 import { banStatus, filterBans, isKickRecord, type BanFilter } from "@/lib/format"
 import { usePanel } from "@/pages/panel/panel-context"
+import { NameFilterTab } from "@/pages/panel/sections/name-filter"
 
 export function useUnban() {
   const { confirm } = useConfirm()
@@ -31,8 +31,8 @@ export function useUnban() {
   }
 }
 
-export function BansSection() {
-  const { dashboard, dashboardLoading, account, can, openPlayer, openAction } = usePanel()
+function BanListTab() {
+  const { dashboard, dashboardLoading, account, can, openAction, openPlayer } = usePanel()
   const unban = useUnban()
   const [filter, setFilter] = useState<BanFilter>("all")
   const [query, setQuery] = useState("")
@@ -53,7 +53,7 @@ export function BansSection() {
       banRemainingColumn(),
       {
         id: "actions",
-        header: "",
+        header: () => <span className="sr-only">Actions</span>,
         enableSorting: false,
         cell: ({ row }) => {
           const ban = row.original
@@ -70,33 +70,43 @@ export function BansSection() {
   )
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Ban list</CardTitle>
-        <CardDescription>Console bans, moderator kicks and private room kicks. Click a row to open the player.</CardDescription>
-        {can("ban") && (
-          <CardAction>
-            <Button size="sm" variant="destructive" onClick={() => openAction("ban")}>
+    <DataTable
+      noun="record"
+      columns={columns}
+      data={rows}
+      loading={dashboardLoading}
+      emptyTitle={filter !== "all" ? "No matching bans" : "No bans"}
+      onRowClick={(ban) => openPlayer({ pid: ban.pid, fc: ban.fc, name: ban.name })}
+      renderCard={(ban) => <BanCard ban={ban} showPid />}
+      search={{ value: query, onChange: setQuery, placeholder: "Name, code, reason, moderator" }}
+      filters={
+        <>
+          {can("ban") && (
+            <Button variant="destructive" className="sm:order-last" onClick={() => openAction("ban")}>
               <Gavel data-icon="inline-start" /> Ban a player
             </Button>
-          </CardAction>
-        )}
-      </CardHeader>
-      <CardContent>
-        <DataTable
-          columns={columns}
-          data={rows}
-          loading={dashboardLoading}
-          emptyTitle="No bans found"
-          onRowClick={(ban) => openPlayer({ pid: ban.pid, fc: ban.fc, name: ban.name })}
-          toolbar={
-            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-              <SearchInput value={query} onChange={setQuery} placeholder="Name, friend code, reason, moderator" className="lg:w-80" />
-              <BanFilterToggle value={filter} onChange={setFilter} showMine={!!(account.pid || account.fc)} />
-            </div>
-          }
-        />
-      </CardContent>
-    </Card>
+          )}
+          <BanFilterSelect value={filter} onChange={setFilter} showMine={!!(account.pid || account.fc)} />
+        </>
+      }
+    />
+  )
+}
+
+export function BansSection() {
+  const { view } = usePanel()
+  // The filter stays once it was opened, so looking at the ban list does not lose unsaved words.
+  const [filterOpened, setFilterOpened] = useState(false)
+  if (view === "name-filter" && !filterOpened) setFilterOpened(true)
+
+  return (
+    <>
+      {view === "list" && <BanListTab />}
+      {(filterOpened || view === "name-filter") && (
+        <div className="grid" hidden={view !== "name-filter"}>
+          <NameFilterTab />
+        </div>
+      )}
+    </>
   )
 }

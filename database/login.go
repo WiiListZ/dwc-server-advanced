@@ -12,19 +12,25 @@ import (
 )
 
 const (
+	// SearchUserBan finds a ban by profile, device or IP address. $1 are the
+	// device IDs of the player and $6 the ones shared by many players, which
+	// must not spread the ban of one player to everybody else.
 	SearchUserBan = `
 	WITH known_ng_device_ids AS (
 		WITH RECURSIVE device_tree AS (
-			SELECT unnest(ng_device_id) AS device_id
+			SELECT device.id AS device_id
 			FROM users
+			CROSS JOIN LATERAL unnest(ng_device_id) AS device(id)
 			WHERE allow_default_keys = FALSE AND ng_device_id && $1
+			  AND device.id <> ALL($6::bigint[])
 			UNION
-			SELECT unnest(ng_device_id)
-			FROM users
-			JOIN device_tree dt
-			ON allow_default_keys = FALSE AND ng_device_id && array[dt.device_id]
+			SELECT device.id
+			FROM device_tree dt
+			JOIN users ON allow_default_keys = FALSE AND ng_device_id && array[dt.device_id]
+			CROSS JOIN LATERAL unnest(ng_device_id) AS device(id)
+			WHERE device.id <> ALL($6::bigint[])
 		) SELECT array_agg(DISTINCT device_id) FROM device_tree
-	) SELECT has_ban, ban_tos, ng_device_id, ban_reason
+	) SELECT has_ban, COALESCE(ban_tos, false), ng_device_id, COALESCE(ban_reason, '')
 	FROM users
 	WHERE has_ban = true
 	  AND (profile_id = $2
@@ -32,15 +38,30 @@ const (
 	  	OR last_ip_address = $3
 		OR ($4 != '' AND last_ip_address = $4))
 	  AND (ban_expires IS NULL OR ban_expires > $5)
-	ORDER BY ban_tos DESC LIMIT 1`
+	ORDER BY COALESCE(ban_tos, false) DESC LIMIT 1`
 )
 
 var (
 	ErrDeviceIDMismatch   = errors.New("NG device ID mismatch")
 	ErrProhibitedDeviceID = errors.New("used prohibited NG device ID in request")
-	ErrProfileBannedTOS   = errors.New("profile is banned for violating the Terms of Service")
+	ErrProfileBanned      = errors.New("profile is banned")
 )
 
+// mayAddDeviceID reports whether a profile may be used from a device it was
+// never used on. mode is the allowMultipleDeviceIDs setting.
+func mayAddDeviceID(mode string, sameIPAddress bool) bool {
+	switch mode {
+	case common.DeviceIDModeAlways:
+		return true
+	case common.DeviceIDModeSameIPAddress:
+		return sameIPAddress
+	default:
+		return false
+	}
+}
+
+// LoginUserToGPCM logs a player in and creates the profile on the first login.
+// When the login is refused the returned user holds what is known about them.
 func (c *Connection) LoginUserToGPCM(userId uint64, gsbrcd string, profileId uint32, defaultKey bool, ngDeviceId uint32, ipAddress string, ingamesn string, deviceAuth bool, consoleFriendCode uint64, consoleType string) (User, error) {
 	var exists bool
 	err := c.pool.QueryRow(c.ctx, DoesUserExist, userId, gsbrcd).Scan(&exists)
@@ -89,7 +110,7 @@ func (c *Connection) LoginUserToGPCM(userId uint64, gsbrcd string, profileId uin
 		user.OpenHostMode = NormalizeOpenHostMode(user.OpenHostMode)
 
 		if defaultKey && !allowDefaultKeys && !common.GetConfig().AllowDefaultDolphinKeys {
-			return User{}, ErrProhibitedDeviceID
+			return user, ErrProhibitedDeviceID
 		}
 
 		if firstName != nil {
@@ -118,14 +139,13 @@ func (c *Connection) LoginUserToGPCM(userId uint64, gsbrcd string, profileId uin
 		}
 
 		if !validDeviceId && ngDeviceId != 0 {
-			if len(user.NgDeviceId) > 0 && common.GetConfig().AllowMultipleDeviceIDs != "always" {
-				if common.GetConfig().AllowMultipleDeviceIDs == "SameIPAddress" && (lastIPAddress == nil || ipAddress != *lastIPAddress) {
-					logging.Error("DATABASE", "NG device ID mismatch for profile", aurora.Cyan(user.ProfileId), "- expected one of {", deviceIdList[:len(deviceIdList)-2], "} but got", aurora.Cyan(fmt.Sprintf("%08x", ngDeviceId)))
-					return User{}, ErrDeviceIDMismatch
-				}
-			}
-
 			if len(user.NgDeviceId) > 0 {
+				sameIPAddress := lastIPAddress != nil && ipAddress == *lastIPAddress
+				if !mayAddDeviceID(common.GetConfig().AllowMultipleDeviceIDs, sameIPAddress) {
+					logging.Error("DATABASE", "NG device ID mismatch for profile", aurora.Cyan(user.ProfileId), "- expected one of {", deviceIdList[:len(deviceIdList)-2], "} but got", aurora.Cyan(fmt.Sprintf("%08x", ngDeviceId)))
+					return user, ErrDeviceIDMismatch
+				}
+
 				logging.Warn("DATABASE", "Adding NG device ID", aurora.Cyan(fmt.Sprintf("%08x", ngDeviceId)), "to profile", aurora.Cyan(user.ProfileId))
 			}
 
@@ -134,7 +154,7 @@ func (c *Connection) LoginUserToGPCM(userId uint64, gsbrcd string, profileId uin
 		} else if deviceAuth && !validDeviceId && ngDeviceId == 0 {
 			if len(user.NgDeviceId) > 0 && !common.GetConfig().AllowConnectWithoutDeviceID {
 				logging.Error("DATABASE", "NG device ID not provided for profile", aurora.Cyan(user.ProfileId), "- expected one of {", deviceIdList[:len(deviceIdList)-2], "} but got", aurora.Cyan("00000000"))
-				return User{}, ErrDeviceIDMismatch
+				return user, ErrDeviceIDMismatch
 			}
 		}
 
@@ -176,30 +196,21 @@ func (c *Connection) LoginUserToGPCM(userId uint64, gsbrcd string, profileId uin
 
 	// Attach this user to its console row (best effort) so panel features can
 	// reason about console-level bans + linking.
-	for _, dev := range user.NgDeviceId {
-		if dev == 0 {
-			continue
-		}
-		consoleID, ok, err := c.EnsureConsoleByDeviceID(dev)
-		if err != nil {
-			logging.Warn("DATABASE", "Failed to ensure console row:", err.Error())
-			break
-		}
-		if !ok {
-			continue
-		}
+	if consoleID, err := c.ensureConsoleForDevices(user.ProfileId, user.NgDeviceId); err != nil {
+		logging.Warn("DATABASE", "Failed to ensure console row:", err.Error())
+	} else if consoleID > 0 {
 		_ = c.AttachUserToConsole(user.ProfileId, consoleID)
 		_ = c.TouchConsoleLogin(consoleID, consoleType, consoleFriendCode)
-		break
 	}
 
 	// Find ban from device ID or IP address
 	var banExists bool
-	var banTOS bool
+	var fullBan bool // Otherwise the player is only kept out of public matches
 	var bannedDeviceIdList []uint32
 	var banReason string
 	timeNow := time.Now().UTC()
-	err = c.pool.QueryRow(c.ctx, SearchUserBan, user.NgDeviceId, user.ProfileId, ipAddress, *lastIPAddress, timeNow).Scan(&banExists, &banTOS, &bannedDeviceIdList, &banReason)
+	err = c.pool.QueryRow(c.ctx, SearchUserBan, uniqueDeviceIDs(user.NgDeviceId), user.ProfileId, ipAddress, *lastIPAddress, timeNow, common.SharedDeviceIDs).
+		Scan(&banExists, &fullBan, &bannedDeviceIdList, &banReason)
 
 	if err != nil {
 		if err != pgx.ErrNoRows {
@@ -229,9 +240,11 @@ func (c *Connection) LoginUserToGPCM(userId uint64, gsbrcd string, profileId uin
 			bannedDeviceId = bannedDeviceIdList[len(bannedDeviceIdList)-1]
 		}
 
-		if banTOS {
+		if fullBan {
 			logging.Warn("DATABASE", "Profile", aurora.Cyan(user.ProfileId), "is banned")
-			return User{RestrictedDeviceId: bannedDeviceId, BanReason: banReason}, ErrProfileBannedTOS
+			user.RestrictedDeviceId = bannedDeviceId
+			user.BanReason = banReason
+			return user, ErrProfileBanned
 		}
 
 		logging.Warn("DATABASE", "Profile", aurora.Cyan(user.ProfileId), "is restricted")

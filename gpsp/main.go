@@ -4,6 +4,8 @@ import (
 	"dwc-server-advanced/common"
 	"dwc-server-advanced/gpcm"
 	"dwc-server-advanced/logging"
+	"strconv"
+	"strings"
 )
 
 var ServerName = "gpsp"
@@ -23,11 +25,15 @@ func CloseConnection(index uint64) {
 func HandlePacket(index uint64, data []byte) {
 	moduleName := "GPSP"
 
+	defer logging.RecoverPacket("gpsp", "connection "+strconv.FormatUint(index, 10))
+
 	// TODO: Handle split packets
-	message := ""
+	var decoded strings.Builder
+	decoded.Grow(len(data))
 	for _, b := range data {
-		message += string(b)
+		decoded.WriteRune(rune(b))
 	}
+	message := decoded.String()
 
 	commands, err := common.ParseGameSpyMessage(message)
 	if err != nil {

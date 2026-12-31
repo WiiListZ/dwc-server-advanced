@@ -54,15 +54,20 @@ func (g *GameSpySession) handleWWFCReport(command common.GameSpyCommand) {
 			packet, err := common.Base64DwcEncoding.DecodeString(value)
 			if err != nil {
 				logging.Error(g.ModuleName, "Error decoding", keyColored+":", err.Error())
+				logging.ReportMalformedPacket("GPCM", g.RemoteAddr, "invalid player data report")
 				continue
 			}
 
 			if len(packet) != 0xC0 {
 				logging.Error(g.ModuleName, "Invalid", keyColored, "record length:", len(packet))
+				logging.ReportMalformedPacket("GPCM", g.RemoteAddr, "invalid player data report")
 				continue
 			}
 
-			qr2.ProcessUSER(g.User.ProfileId, g.QR2IP, packet)
+			names := qr2.ProcessUSER(g.User.ProfileId, g.QR2IP, packet)
+			if g.enforceNameFilter(names...) {
+				return
+			}
 
 		case "wl:mkw_select_course", "wl:mkw_select_cc":
 			if g.GameName != "mariokartwii" {

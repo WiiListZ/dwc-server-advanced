@@ -84,6 +84,13 @@ var (
 	regexMatchmakingProfile = regexp.MustCompile(`\bdwc_pid\s*!=\s*(\d{1,10})\b`)
 )
 
+// isPrivateField reports whether a field would reveal the address of a player or
+// is only kept for the server itself, such as +gppublicip.
+func isPrivateField(field string) bool {
+	return field == "publicip" || field == "publicport" || strings.HasPrefix(field, "localip") || field == "localport" ||
+		strings.HasPrefix(field, "+")
+}
+
 func handleServerListRequest(moduleName string, connIndex uint64, address string, buffer []byte) {
 	index := 9
 	queryGame, index, err := popString(buffer, index)
@@ -130,15 +137,10 @@ func handleServerListRequest(moduleName string, connIndex uint64, address string
 		return
 	}
 
-	var output []byte
-	for _, s := range strings.Split(strings.Split(address, ":")[0], ".") {
-		val, err := strconv.Atoi(s)
-		if err != nil {
-			panic(err)
-		}
-
-		output = append(output, byte(val))
-	}
+	// The reply starts with the client's address
+	output := common.IPFormatBytes(address)
+	_, port := common.IPFormatToInt(address)
+	output = binary.BigEndian.AppendUint16(output, port)
 
 	var fieldList []string
 	if options&NoServerListOption == 0 {
@@ -147,23 +149,19 @@ func handleServerListRequest(moduleName string, connIndex uint64, address string
 				continue
 			}
 
-			// Skip private fields
-			if field == "publicip" || field == "publicport" || strings.HasPrefix(field, "localip") || field == "localport" {
+			if isPrivateField(field) {
 				continue
 			}
 
+			// The number of fields is sent as one byte
+			if len(fieldList) == 0xFF {
+				break
+			}
 			fieldList = append(fieldList, field)
 		}
 	} else {
 		filter = ""
 	}
-
-	// The client's port
-	port, err := strconv.Atoi(strings.Split(address, ":")[1])
-	if err != nil {
-		panic(err)
-	}
-	output = binary.BigEndian.AppendUint16(output, uint16(port))
 
 	output = append(output, byte(len(fieldList)))
 	for _, field := range fieldList {
@@ -179,19 +177,19 @@ func handleServerListRequest(moduleName string, connIndex uint64, address string
 	if options&NoServerListOption == 0 && filter != "" && filter != " " && filter != "0" {
 		if match := regexSelfLookup.FindStringSubmatch(filter); match != nil {
 			// Self lookup is handled differently
-			servers = filterSelfLookup(moduleName, qr2.GetSessionServers(), queryGame, match[1], callerPublicIP)
+			servers = filterSelfLookup(moduleName, qr2.GetSessionServers(queryGame), queryGame, match[1], callerPublicIP)
 		} else if match := regexMatchmakingProfile.FindStringSubmatch(filter); match != nil {
 			profileID, err := strconv.ParseUint(match[1], 10, 32)
 			if err != nil {
-				servers = filterServers(moduleName, qr2.GetSessionServers(), queryGame, filter)
+				servers = filterServers(moduleName, qr2.GetSessionServers(queryGame), queryGame, filter)
 			} else if server, assignment, ok := qr2.GetForcedRoomServer(uint32(profileID), queryGame); ok {
 				logging.Notice(moduleName, "Forced matchmaking result for", aurora.Cyan(profileID), "to room", aurora.Cyan(assignment.RoomID))
 				servers = []map[string]string{server}
 			} else {
-				servers = filterServers(moduleName, qr2.GetSessionServers(), queryGame, filter)
+				servers = filterServers(moduleName, qr2.GetSessionServers(queryGame), queryGame, filter)
 			}
 		} else {
-			servers = filterServers(moduleName, qr2.GetSessionServers(), queryGame, filter)
+			servers = filterServers(moduleName, qr2.GetSessionServers(queryGame), queryGame, filter)
 		}
 	}
 
@@ -219,6 +217,7 @@ func handleServerListRequest(moduleName string, connIndex uint64, address string
 			ip, err := strconv.ParseInt(publicip, 10, 32)
 			if err != nil {
 				logging.Error(moduleName, "Server has invalid public IP value:", aurora.Cyan(publicip))
+				continue
 			}
 
 			flagsBuffer = binary.BigEndian.AppendUint32(flagsBuffer, uint32(ip))
@@ -299,6 +298,7 @@ func handleServerListRequest(moduleName string, connIndex uint64, address string
 			searchID, err := strconv.ParseInt(searchIDStr, 10, 64)
 			if err != nil {
 				logging.Error(moduleName, "Server has invalid search ID value:", aurora.Cyan(searchIDStr))
+				continue
 			}
 
 			// Append low value as public IP
@@ -347,13 +347,20 @@ func handleServerListRequest(moduleName string, connIndex uint64, address string
 	}
 }
 
-func handleSendMessageRequest(moduleName string, connIndex uint64, address string, buffer []byte) {
-	common.MaybeUnused(connIndex)
+func handleSendMessageRequest(moduleName string, address string, buffer []byte) {
+	if len(buffer) < 9 {
+		logging.Error(moduleName, "Message request is too short")
+		logging.ReportMalformedPacket("SB", address, "message request is too short")
+		return
+	}
+
 	// Read search ID from buffer
 	searchID := uint64(binary.BigEndian.Uint32(buffer[3:7]))
 	searchID |= uint64(binary.BigEndian.Uint16(buffer[7:9])) << 32
 
 	logging.Notice(moduleName, "Send message from to", aurora.Cyan(fmt.Sprintf("%012x", searchID)))
 
-	go qr2.SendClientMessage(address, searchID, buffer[9:])
+	// Copied because the buffer is used again for the next request
+	message := append([]byte(nil), buffer[9:]...)
+	go qr2.SendClientMessage(address, searchID, message)
 }

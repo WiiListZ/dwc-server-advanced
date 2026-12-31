@@ -49,11 +49,11 @@ export type ServerSettings = {
 }
 
 export const LOG_LEVELS = [
-  { value: 0, label: "0 · Nothing" },
-  { value: 1, label: "1 · General" },
-  { value: 2, label: "2 · + Errors" },
-  { value: 3, label: "3 · + Warnings" },
-  { value: 4, label: "4 · + Info (most detail)" },
+  { value: 0, label: "Nothing" },
+  { value: 1, label: "General only" },
+  { value: 2, label: "General and errors" },
+  { value: 3, label: "Also warnings" },
+  { value: 4, label: "Everything, for finding problems" },
 ]
 
 export const LOG_OUTPUTS = [
@@ -63,28 +63,10 @@ export const LOG_OUTPUTS = [
 ]
 
 export const DEVICE_ID_MODES = [
-  { value: "never", label: "Never" },
-  { value: "SameIPAddress", label: "Only from the same IP address" },
-  { value: "always", label: "Always" },
+  { value: "strict", label: "No, one console only" },
+  { value: "SameIPAddress", label: "Yes, from the same IP address" },
+  { value: "always", label: "Yes, from anywhere" },
 ]
 
-export const WEBHOOK_EVENTS = [
-  "all",
-  "backend_started",
-  "backend_stopped",
-  "profile_created",
-  "logged_in",
-  "logged_out",
-  "profile_kicked",
-  "profile_banned",
-  "profile_unbanned",
-  "gpcm_returned_error",
-  "group_created",
-  "group_deleted",
-  "natneg_failed",
-  "reported_bad_packet",
-  "room_player_reported",
-  "disabled_game_added",
-  "disabled_game_removed",
-  "server_updated",
-]
+/** An event a webhook can report, as the server names it. */
+export type EventType = { type: string; category: string; label: string }

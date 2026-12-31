@@ -32,6 +32,10 @@ const (
 
 var profilePageHTML = mustReadPage("profile.html")
 
+// avatarSlots limits how many images are decoded at once. A large one needs
+// more than 100 MB of memory while it is processed.
+var avatarSlots = make(chan struct{}, 2)
+
 func profilesEnabled() bool {
 	return common.GetConfig().Profiles.Enabled
 }
@@ -112,11 +116,14 @@ func HandleProfilePage(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if _, found, err := db.GetSiteProfile(username); err != nil || !found {
-		http.NotFound(w, r)
-		return
+	// The page itself says when there is no such account, or when it cannot be loaded.
+	status := http.StatusOK
+	if _, found, err := db.GetSiteProfile(username); err != nil {
+		status = http.StatusInternalServerError
+	} else if !found {
+		status = http.StatusNotFound
 	}
-	writeHTMLPage(w, r, profilePageHTML)
+	writeHTMLPageStatus(w, r, profilePageHTML, status)
 }
 
 func canModerateProfiles(account database.PanelAccount) bool {
@@ -449,6 +456,11 @@ func HandlePanelProfileModeration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	logging.Notice("API", "Moderator", moderator.Username, "cleared the", req.Clear, "of profile", profile.Username)
+	logging.Event("site_profile_cleared", map[string]any{
+		"username":  profile.Username,
+		"cleared":   req.Clear,
+		"moderator": moderator.Username,
+	})
 	writePanelJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -482,6 +494,10 @@ func processAvatar(data []byte) ([]byte, error) {
 	if len(data) == 0 {
 		return nil, errors.New("image required")
 	}
+
+	avatarSlots <- struct{}{}
+	defer func() { <-avatarSlots }()
+
 	config, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, errors.New("image must be PNG, JPEG or GIF")

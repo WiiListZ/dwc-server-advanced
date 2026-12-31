@@ -1,25 +1,28 @@
-import { BookOpen, CalendarClock, CircleAlert, Download, ExternalLink, HardDrive, KeyRound, RefreshCw, RotateCcw, Save, Settings2, SquareTerminal, X } from "lucide-react"
+import { CalendarClock, CircleAlert, ExternalLink, RotateCcw } from "lucide-react"
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react"
 import { toast } from "sonner"
 
 import { useConfirm } from "@/components/confirm"
+import { FilterSelect } from "@/components/filters"
+import { FormDialog } from "@/components/form-dialog"
+import { LoadError } from "@/components/load-error"
 import { SettingsFields, type SettingsSection } from "@/components/settings-form"
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Card, CardAction, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
+import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Separator } from "@/components/ui/separator"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Spinner } from "@/components/ui/spinner"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { api, errorMessage } from "@/lib/api"
+import { api, errorMessage, list } from "@/lib/api"
 import { fmtDate, relativeTime } from "@/lib/format"
-import type { ServerSettings } from "@/lib/server-settings"
-import { ServerConsoleCard } from "@/pages/panel/sections/server-console"
-import { ServerFilesCard } from "@/pages/panel/sections/server-files"
+import type { EventType, ServerSettings } from "@/lib/server-settings"
+import { usePanel } from "@/pages/panel/panel-context"
+import { SaveBar } from "@/pages/panel/save-bar"
+import { ServerConsole } from "@/pages/panel/sections/server-console"
+import { ServerFiles } from "@/pages/panel/sections/server-files"
 
 export type UpdateStatus = {
   current: string
@@ -64,6 +67,13 @@ function presetTime(preset: string): Date {
   return d
 }
 
+const PRESETS = [
+  { value: "1h", label: "In 1 hour" },
+  { value: "4h", label: "In 4 hours" },
+  { value: "night", label: "At 04:00" },
+  { value: "custom", label: "Pick a date and time" },
+]
+
 function ScheduleDialog({ open, onClose, onScheduled, version }: { open: boolean; onClose: () => void; onScheduled: (s: UpdateStatus) => void; version: string }) {
   const [preset, setPreset] = useState("night")
   const [custom, setCustom] = useState(() => toLocalInput(presetTime("night")))
@@ -86,44 +96,46 @@ function ScheduleDialog({ open, onClose, onScheduled, version }: { open: boolean
   }
 
   return (
-    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>Install {version} later</DialogTitle>
-          <DialogDescription>The server installs the update by itself at the chosen time and restarts for a few seconds.</DialogDescription>
-        </DialogHeader>
-        <FieldGroup>
+    <FormDialog
+      open={open}
+      onClose={onClose}
+      title={`Install ${version} later`}
+      description="The server installs the update by itself at the chosen time and restarts for a few seconds."
+      submitLabel="Schedule"
+      busy={busy}
+      onSubmit={() => void submit()}
+      className="sm:max-w-md"
+    >
+      <FieldGroup>
+        <Field>
+          <FieldLabel htmlFor="update-when">When</FieldLabel>
+          <Select value={preset} onValueChange={setPreset}>
+            <SelectTrigger id="update-when" className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {PRESETS.map((p) => (
+                <SelectItem key={p.value} value={p.value}>
+                  {p.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
+        {preset === "custom" && (
           <Field>
-            <FieldLabel>When</FieldLabel>
-            <ToggleGroup type="single" variant="outline" value={preset} onValueChange={(v) => v && setPreset(v)} className="flex-wrap justify-start">
-              <ToggleGroupItem value="1h" className="px-3">In 1 hour</ToggleGroupItem>
-              <ToggleGroupItem value="4h" className="px-3">In 4 hours</ToggleGroupItem>
-              <ToggleGroupItem value="night" className="px-3">At 04:00</ToggleGroupItem>
-              <ToggleGroupItem value="custom" className="px-3">Custom</ToggleGroupItem>
-            </ToggleGroup>
+            <FieldLabel htmlFor="update-at">Date and time</FieldLabel>
+            <Input id="update-at" type="datetime-local" value={custom} onChange={(e) => setCustom(e.target.value)} />
           </Field>
-          {preset === "custom" && (
-            <Field>
-              <FieldLabel htmlFor="update-at">Date and time</FieldLabel>
-              <Input id="update-at" type="datetime-local" value={custom} onChange={(e) => setCustom(e.target.value)} />
-            </Field>
-          )}
-          <FieldDescription>Installs {Number.isNaN(when.getTime()) ? "…" : `${fmtDate(when.toISOString())} (${relativeTime(when.toISOString())})`}. Players online at that time are disconnected briefly.</FieldDescription>
-        </FieldGroup>
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button onClick={() => void submit()} disabled={busy}>
-            {busy ? <Spinner /> : <CalendarClock data-icon="inline-start" />} Schedule
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        )}
+        <FieldDescription>Installs {Number.isNaN(when.getTime()) ? "…" : `${fmtDate(when.toISOString())} (${relativeTime(when.toISOString())})`}. Players online at that time are disconnected briefly.</FieldDescription>
+      </FieldGroup>
+    </FormDialog>
   )
 }
 
-function UpdatesCard() {
+/** The version in use, and what to do about a newer one. */
+function VersionStatus() {
   const { confirm } = useConfirm()
   const [status, setStatus] = useState<UpdateStatus | null>(null)
   const [checking, setChecking] = useState(false)
@@ -179,146 +191,135 @@ function UpdatesCard() {
     }
   }
 
-  if (!status) return <Skeleton className="h-48" />
+  if (!status) return <Skeleton className="h-12" />
+  const facts = [
+    status.available ? `${status.latest?.tag} is available` : status.latest ? "Up to date" : status.mode === "disabled" ? "Update checks are off" : status.error ? "" : "No release published yet",
+    status.platform,
+    status.last_checked && `checked ${relativeTime(status.last_checked)}`,
+  ]
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          Version {status.current} {status.available ? <Badge>Update available</Badge> : status.latest ? <Badge variant="outline">Up to date</Badge> : null}
-        </CardTitle>
-        <CardDescription>
-          {status.platform}
-          {status.last_checked ? ` · checked ${relativeTime(status.last_checked)}` : ""}
-          {status.mode === "disabled" ? " · update checks are off" : ""}
-        </CardDescription>
-        <CardAction>
-          <Button size="sm" variant="outline" onClick={() => void check()} disabled={checking || status.mode === "disabled"}>
-            {checking ? <Spinner /> : <RefreshCw data-icon="inline-start" />} Check now
-          </Button>
-        </CardAction>
-      </CardHeader>
-      <CardContent className="grid gap-4">
-        {status.error && (
-          <Alert variant="destructive">
-            <CircleAlert />
-            <AlertTitle>Last check failed</AlertTitle>
-            <AlertDescription>{status.error}</AlertDescription>
-          </Alert>
-        )}
-        {restarting && (
-          <Alert>
-            <Spinner />
-            <AlertTitle>Installing and restarting…</AlertTitle>
-            <AlertDescription>This page reloads when the server is back.</AlertDescription>
-          </Alert>
-        )}
-        {status.schedule && (
-          <Alert>
-            <CalendarClock />
-            <AlertTitle>
-              {status.schedule.version} installs {fmtDate(status.schedule.at)}
-            </AlertTitle>
-            <AlertDescription>
-              Scheduled by {status.schedule.moderator} · {relativeTime(status.schedule.at)}
-            </AlertDescription>
-            <AlertAction>
-              <Button size="sm" variant="ghost" onClick={() => void cancelSchedule()}>
-                <X data-icon="inline-start" /> Cancel
-              </Button>
-            </AlertAction>
-          </Alert>
-        )}
-        {status.available && status.latest && (
-          <div className="grid gap-3 rounded-lg border p-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-semibold">{status.latest.name || status.latest.tag}</span>
-              <span className="text-sm text-muted-foreground">released {relativeTime(status.latest.published)}</span>
-              <Button asChild size="sm" variant="link" className="ml-auto h-auto p-0">
-                <a href={status.latest.url} target="_blank" rel="noreferrer">
-                  Release page <ExternalLink data-icon="inline-end" />
-                </a>
-              </Button>
-            </div>
-            {status.latest.notes && <pre className="max-h-56 overflow-y-auto rounded-md bg-muted/50 p-3 font-sans text-sm whitespace-pre-wrap">{status.latest.notes}</pre>}
-            {status.mode !== "self" && <p className="text-sm text-muted-foreground">{status.mode_reason}</p>}
+    <div className="grid gap-4">
+      <Field orientation="horizontal">
+        <FieldContent>
+          <FieldTitle>Version {status.current}</FieldTitle>
+          <FieldDescription>{facts.filter(Boolean).join(" · ")}</FieldDescription>
+        </FieldContent>
+        <Button variant="outline" onClick={() => void check()} disabled={checking || status.mode === "disabled"}>
+          {checking && <Spinner />} Check now
+        </Button>
+      </Field>
+      {status.error && (
+        <Alert variant="destructive">
+          <CircleAlert />
+          <AlertTitle>Last check failed</AlertTitle>
+          <AlertDescription>{status.error}</AlertDescription>
+        </Alert>
+      )}
+      {restarting && (
+        <Alert>
+          <Spinner />
+          <AlertTitle>Installing and restarting…</AlertTitle>
+          <AlertDescription>This page reloads when the server is back.</AlertDescription>
+        </Alert>
+      )}
+      {status.schedule && (
+        <Alert>
+          <CalendarClock />
+          <AlertTitle>
+            {status.schedule.version} installs {fmtDate(status.schedule.at)}
+          </AlertTitle>
+          <AlertDescription>
+            Scheduled by {status.schedule.moderator} · {relativeTime(status.schedule.at)}
+          </AlertDescription>
+          <AlertAction>
+            <Button size="sm" variant="outline" onClick={() => void cancelSchedule()}>
+              Cancel
+            </Button>
+          </AlertAction>
+        </Alert>
+      )}
+      {status.latest && (
+        <div className="overflow-hidden rounded-lg border text-sm">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 p-3">
+            <span className="font-medium">{status.latest.name || status.latest.tag}</span>
+            <span className="text-muted-foreground">released {relativeTime(status.latest.published)}</span>
+            <a href={status.latest.url} target="_blank" rel="noreferrer" className="ml-auto inline-flex items-center gap-1 underline underline-offset-4">
+              Release page <ExternalLink className="size-3.5" />
+            </a>
           </div>
-        )}
-        {!status.latest && !status.error && status.mode !== "disabled" && <p className="text-sm text-muted-foreground">No release published yet.</p>}
-      </CardContent>
-      {status.available && status.mode === "self" && (
-        <CardFooter className="flex-wrap gap-2">
-          <Button onClick={() => void installNow()} disabled={restarting || status.installing}>
-            <Download data-icon="inline-start" /> Install now and restart
-          </Button>
-          <Button variant="outline" onClick={() => setScheduling(true)} disabled={restarting}>
-            <CalendarClock data-icon="inline-start" /> Install later
-          </Button>
-        </CardFooter>
+          {status.latest.notes && (
+            <div tabIndex={0} role="region" aria-label="Release notes" className="max-h-[28rem] overflow-y-auto border-t p-4">
+              <Suspense fallback={<Skeleton className="h-40" />}>
+                <Markdown text={status.latest.notes} compact />
+              </Suspense>
+            </div>
+          )}
+          {status.available && (
+            <div className="flex flex-wrap items-center gap-2 border-t p-3">
+              {status.mode === "self" ? (
+                <>
+                  <Button onClick={() => void installNow()} disabled={restarting || status.installing}>
+                    Install now and restart
+                  </Button>
+                  <Button variant="outline" onClick={() => setScheduling(true)} disabled={restarting}>
+                    Install later
+                  </Button>
+                </>
+              ) : (
+                <p className="text-muted-foreground">{status.mode_reason}</p>
+              )}
+            </div>
+          )}
+        </div>
       )}
       {status.latest && <ScheduleDialog open={scheduling} onClose={() => setScheduling(false)} onScheduled={setStatus} version={status.latest.tag} />}
-    </Card>
+    </div>
   )
 }
 
-const TABS: { id: SettingsSection; label: string; description: string }[] = [
-  { id: "general", label: "General", description: "Server name and logging." },
+const GROUPS: { id: SettingsSection; label: string; description: string }[] = [
+  { id: "general", label: "General", description: "Server name, welcome message, and logging." },
   { id: "network", label: "Network", description: "Addresses and ports of the game services and the website." },
-  { id: "https", label: "HTTPS", description: "Certificates and the Wii/DS SSL exploits." },
+  { id: "https", label: "HTTPS", description: "Certificates and the Wii and DS SSL exploits." },
   { id: "database", label: "Database", description: "PostgreSQL connection." },
   { id: "clients", label: "Clients", description: "Which consoles and emulators may connect." },
   { id: "moderation", label: "Moderation", description: "What happens to lifted bans and how long history stays visible." },
-  { id: "updates", label: "Updates", description: "Release checks from GitHub." },
+  { id: "updates", label: "Updates", description: "The version in use and the checks for a new one." },
   { id: "events", label: "Events", description: "Event log and Discord webhooks." },
   { id: "advanced", label: "Advanced", description: "Internal addresses and the API secret." },
 ]
 
-const ServerDocsCard = lazy(() => import("@/pages/panel/sections/server-docs").then((m) => ({ default: m.ServerDocsCard })))
+const Markdown = lazy(() => import("@/components/markdown"))
+const ServerDocs = lazy(() => import("@/pages/panel/sections/server-docs").then((m) => ({ default: m.ServerDocs })))
 
-const SERVER_TABS = [
-  { id: "settings", label: "Settings", icon: Settings2 },
-  { id: "console", label: "Console", icon: SquareTerminal },
-  { id: "files", label: "Files", icon: HardDrive },
-  { id: "docs", label: "Docs", icon: BookOpen },
-] as const
-type ServerTab = (typeof SERVER_TABS)[number]["id"]
-
-function tabFromHash(): ServerTab {
-  const hash = window.location.hash.replace(/^#/, "")
-  return SERVER_TABS.some((t) => t.id === hash) ? (hash as ServerTab) : "settings"
-}
-
-export function ServerSection() {
+function ServerSettingsView() {
   const { confirm } = useConfirm()
-  const [tab, setTab] = useState<ServerTab>(tabFromHash)
-
-  useEffect(() => {
-    const onHash = () => setTab(tabFromHash())
-    window.addEventListener("hashchange", onHash)
-    return () => window.removeEventListener("hashchange", onHash)
-  }, [])
-
-  function changeTab(value: string) {
-    setTab(value as ServerTab)
-    window.history.replaceState(null, "", value === "settings" ? window.location.pathname : `#${value}`)
-  }
+  const { hash, navigate } = usePanel()
+  // Other pages link to one group of settings, like /panel/server#events.
+  const group = GROUPS.find((g) => g.id === hash)?.id ?? "general"
   const [saved, setSaved] = useState<ServerSettings | null>(null)
   const [draft, setDraft] = useState<ServerSettings | null>(null)
   const [path, setPath] = useState("")
+  const [eventTypes, setEventTypes] = useState<EventType[]>([])
+  const [loadError, setLoadError] = useState("")
   const [busy, setBusy] = useState(false)
   const [needsRestart, setNeedsRestart] = useState(false)
   const [restarting, setRestarting] = useState(false)
   const [certGenerating, setCertGenerating] = useState(false)
 
-  useEffect(() => {
-    api<{ settings: ServerSettings; path: string }>("/api/panel/server-settings")
+  const loadSettings = useCallback(() => {
+    api<{ settings: ServerSettings; path: string; event_types?: EventType[] }>("/api/panel/server-settings")
       .then((r) => {
+        setLoadError("")
+        setEventTypes(list(r.event_types))
         setSaved(r.settings)
         setDraft({ ...r.settings, password: "" })
         setPath(r.path)
       })
-      .catch((error) => toast.error(errorMessage(error)))
+      .catch((error) => setLoadError(errorMessage(error)))
   }, [])
+  useEffect(loadSettings, [loadSettings])
 
   const dirty = useMemo(() => !!saved && !!draft && JSON.stringify({ ...draft, password: "" }) !== JSON.stringify({ ...saved, password: "" }) || !!draft?.password, [saved, draft])
 
@@ -364,102 +365,99 @@ export function ServerSection() {
     }
   }
 
+  if (loadError) return <LoadError title="The settings could not be loaded" message={loadError} onRetry={loadSettings} />
+  if (!draft) return <Skeleton className="h-96" />
+
+  const open = (next: string) => navigate("server", next === "general" ? "" : next)
   return (
-    <Tabs value={tab} onValueChange={changeTab} className="gap-6">
-      <TabsList>
-        {SERVER_TABS.map((t) => (
-          <TabsTrigger key={t.id} value={t.id} className="gap-1.5 px-3">
-            <t.icon /> {t.label}
-          </TabsTrigger>
+    <div className="grid gap-6">
+      <Tabs value={group} onValueChange={open} orientation="vertical" className="grid items-start gap-6 lg:grid-cols-[11rem_minmax(0,1fr)] lg:gap-10">
+        <FilterSelect className="w-full lg:hidden" label="Group of settings" value={group} onChange={open} options={GROUPS.map((g) => ({ value: g.id, label: g.label }))} />
+        <TabsList variant="line" className="sticky top-20 w-full items-stretch max-lg:hidden" aria-label="Groups of settings">
+          {GROUPS.map((g) => (
+            <TabsTrigger key={g.id} value={g.id} className="h-9 flex-none px-3">
+              {g.label}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+        {GROUPS.map((g) => (
+          <TabsContent key={g.id} value={g.id} className="grid min-w-0 max-w-3xl gap-6">
+            {needsRestart && (
+              <Alert>
+                <RotateCcw />
+                <AlertTitle>{restarting ? "Restarting…" : "Restart to apply the saved changes"}</AlertTitle>
+                <AlertDescription>Network, HTTPS, database and logging changes are read when the server starts.</AlertDescription>
+              </Alert>
+            )}
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 className="font-semibold">{g.label}</h2>
+                <p className="mt-1 text-muted-foreground">{g.description}</p>
+              </div>
+              <Button variant={needsRestart ? "default" : "outline"} onClick={() => void restart()} disabled={restarting}>
+                {restarting && <Spinner />} Restart server
+              </Button>
+            </div>
+            <FieldGroup>
+              {g.id === "updates" && (
+                <>
+                  <VersionStatus />
+                  <Separator />
+                </>
+              )}
+              <SettingsFields section={g.id} value={draft} onChange={setDraft} eventTypes={eventTypes} />
+              {g.id === "https" && (
+                <>
+                  <Separator />
+                  <Field orientation="horizontal">
+                    <FieldContent>
+                      <FieldTitle>Certificate files</FieldTitle>
+                      <FieldDescription>
+                        {!draft.enableHttps
+                          ? "Enable HTTPS to generate certificates."
+                          : dirty
+                            ? "Save the settings before generating certificates."
+                            : "Creates the ones that are missing. Existing certificates and keys stay. Restart the server afterwards."}
+                      </FieldDescription>
+                    </FieldContent>
+                    <Button type="button" variant="outline" onClick={() => void generateCertificates()} disabled={certGenerating || busy || dirty || !draft.enableHttps}>
+                      {certGenerating && <Spinner />} {certGenerating ? "Generating…" : "Generate"}
+                    </Button>
+                  </Field>
+                </>
+              )}
+            </FieldGroup>
+            <p className="text-xs text-muted-foreground">
+              Saved to <code className="font-mono break-all">{path}</code>
+            </p>
+          </TabsContent>
         ))}
-      </TabsList>
-      <TabsContent value="console">
-        <ServerConsoleCard />
-      </TabsContent>
-      <TabsContent value="files">
-        <ServerFilesCard />
-      </TabsContent>
-      <TabsContent value="docs">
+      </Tabs>
+      <SaveBar dirty={dirty} what="the server settings" busy={busy} onSave={() => void save()} onReset={() => saved && setDraft({ ...saved, password: "" })} />
+    </div>
+  )
+}
+
+export function ServerSection() {
+  const { view } = usePanel()
+  // The settings stay once they were opened, so a look at the console does not lose unsaved changes.
+  const [settingsOpened, setSettingsOpened] = useState(false)
+  if (view === "settings" && !settingsOpened) setSettingsOpened(true)
+
+  return (
+    <>
+      {(settingsOpened || view === "settings") && (
+        <div className="grid" hidden={view !== "settings"}>
+          <ServerSettingsView />
+        </div>
+      )}
+      {view === "console" && <ServerConsole />}
+      {view === "files" && <ServerFiles />}
+      {view === "docs" && (
         <Suspense fallback={<Skeleton className="h-96" />}>
-          <ServerDocsCard />
+          <ServerDocs />
         </Suspense>
-      </TabsContent>
-      <TabsContent value="settings" className="grid gap-6">
-        <UpdatesCard />
-        {needsRestart && (
-          <Alert>
-            <RotateCcw />
-            <AlertTitle>{restarting ? "Restarting…" : "Restart to apply the saved changes"}</AlertTitle>
-            <AlertDescription>Network, HTTPS, database and logging changes are read when the server starts.</AlertDescription>
-            <AlertAction>
-              <Button size="sm" onClick={() => void restart()} disabled={restarting}>
-                {restarting ? <Spinner /> : <RotateCcw data-icon="inline-start" />} Restart now
-              </Button>
-            </AlertAction>
-          </Alert>
-        )}
-        {!draft ? (
-          <Skeleton className="h-96" />
-        ) : (
-          <Card>
-            <CardHeader>
-              <CardTitle>Server settings</CardTitle>
-              <CardDescription>
-                Saved to <code className="font-mono">{path}</code>.
-              </CardDescription>
-              <CardAction>
-                <Button variant="outline" size="sm" onClick={() => void restart()} disabled={restarting}>
-                  <RotateCcw data-icon="inline-start" /> Restart server
-                </Button>
-              </CardAction>
-            </CardHeader>
-            <CardContent>
-              <Tabs defaultValue="general" orientation="vertical" className="flex-col gap-6 md:flex-row">
-                <TabsList variant="line" className="h-fit w-full shrink-0 flex-row items-stretch overflow-x-auto md:w-44 md:flex-col">
-                  {TABS.map((t) => (
-                    <TabsTrigger key={t.id} value={t.id} className="justify-start px-3 py-2">
-                      {t.label}
-                    </TabsTrigger>
-                  ))}
-                </TabsList>
-                <div className="min-w-0 flex-1">
-                  {TABS.map((t) => (
-                    <TabsContent key={t.id} value={t.id}>
-                      <FieldGroup>
-                        <div className="grid gap-1">
-                          <h3 className="font-semibold">{t.label}</h3>
-                          <p className="text-sm text-muted-foreground">{t.description}</p>
-                        </div>
-                        <SettingsFields section={t.id} value={draft} onChange={setDraft} />
-                        {t.id === "https" && (
-                          <div className="grid gap-2 rounded-lg border p-4">
-                            <div className="font-medium">Certificate files</div>
-                            <p className="text-sm text-muted-foreground">Generate missing HTTPS certificates from the saved settings. Existing certificates and keys are preserved. Restart the server afterwards.</p>
-                            <Button type="button" variant="outline" className="w-fit" onClick={() => void generateCertificates()} disabled={certGenerating || busy || dirty || !draft.enableHttps}>
-                              {certGenerating ? <Spinner /> : <KeyRound data-icon="inline-start" />} {certGenerating ? "Generating…" : "Generate certificate files"}
-                            </Button>
-                            {dirty && <p className="text-sm text-muted-foreground">Save the settings before generating certificates.</p>}
-                            {!draft.enableHttps && <p className="text-sm text-muted-foreground">Enable HTTPS to generate certificates.</p>}
-                          </div>
-                        )}
-                      </FieldGroup>
-                    </TabsContent>
-                  ))}
-                </div>
-              </Tabs>
-            </CardContent>
-            <CardFooter className="justify-end gap-2 border-t">
-              <span className="mr-auto text-sm text-muted-foreground">{dirty ? "Unsaved changes" : "All changes saved"}</span>
-              <Button variant="ghost" disabled={!dirty || busy} onClick={() => saved && setDraft({ ...saved, password: "" })}>
-                Reset
-              </Button>
-              <Button disabled={!dirty || busy} onClick={() => void save()}>
-                {busy ? <Spinner /> : <Save data-icon="inline-start" />} Save settings
-              </Button>
-            </CardFooter>
-          </Card>
-        )}
-      </TabsContent>
-    </Tabs>
+      )}
+    </>
   )
 }

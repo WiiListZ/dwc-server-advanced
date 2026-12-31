@@ -1,13 +1,25 @@
 import type { ComponentProps } from "react"
 
-import { Badge } from "@/components/ui/badge"
 import { cn } from "@/lib/utils"
 
 export type Tone = "neutral" | "success" | "warning" | "danger" | "info"
 
-// Badges stay neutral by design; tone is kept so callers still describe intent.
-export function StatusBadge({ tone: _tone, className, ...props }: ComponentProps<typeof Badge> & { tone?: Tone }) {
-  return <Badge variant="outline" className={cn("text-muted-foreground", className)} {...props} />
+const DOTS: Record<Tone, string> = {
+  neutral: "bg-muted-foreground/50",
+  success: "bg-success",
+  warning: "bg-warning",
+  danger: "bg-destructive",
+  info: "bg-chart-1",
+}
+
+/** A state with its name: the text says what it is, the dot makes it quick to scan. */
+export function StatusBadge({ tone = "neutral", className, children, ...props }: ComponentProps<"span"> & { tone?: Tone }) {
+  return (
+    <span className={cn("inline-flex items-center gap-2 text-sm whitespace-nowrap", className)} {...props}>
+      <span className={cn("size-1.5 shrink-0 rounded-full", DOTS[tone])} aria-hidden />
+      {children}
+    </span>
+  )
 }
 
 export function remainingTone(label: string): Tone {
@@ -17,8 +29,6 @@ export function remainingTone(label: string): Tone {
       return "neutral"
     case "Logged":
       return "warning"
-    case "Permanent":
-      return "danger"
     default:
       return "danger"
   }

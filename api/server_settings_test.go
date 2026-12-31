@@ -72,3 +72,18 @@ func TestSettingsRoundTripNeedsNoRestart(t *testing.T) {
 		t.Fatal("non-https webhook accepted")
 	}
 }
+
+func TestSettingsWithoutHTTPSPort(t *testing.T) {
+	base := common.DefaultConfig()
+	base.APISecret = "existing"
+	s := SetupDefaults()
+	s.Username, s.Password = "dwc", "secret"
+	s.EnableHTTPS, s.NASPortHTTPS = false, ""
+	if _, err := applySettings(base, s); err != nil {
+		t.Fatal("an empty HTTPS port must not matter while HTTPS is off:", err)
+	}
+	s.EnableHTTPS, s.CertPath, s.KeyPath = true, "cert.pem", "key.pem"
+	if _, err := applySettings(base, s); err == nil {
+		t.Fatal("HTTPS without a port must be refused")
+	}
+}

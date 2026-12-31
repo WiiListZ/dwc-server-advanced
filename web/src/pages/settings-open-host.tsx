@@ -1,14 +1,15 @@
-import { Lock, Plus, X } from "lucide-react"
+import { Lock, X } from "lucide-react"
 import { useState } from "react"
 import { toast } from "sonner"
 
+import { CopyButton } from "@/components/copy-button"
+import { FormSection } from "@/components/form-section"
+import { PlayerIdInput, playerIdProblem } from "@/components/player-id-input"
 import { StatusBadge } from "@/components/status-badge"
-import { Badge } from "@/components/ui/badge"
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
-import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group"
-import { Item, ItemActions, ItemContent, ItemDescription, ItemTitle } from "@/components/ui/item"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Spinner } from "@/components/ui/spinner"
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { Button } from "@/components/ui/button"
+import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field"
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { errorMessage, post, type OpenHostMode, type OpenHostProfile } from "@/lib/api"
 
 const displayFor = (pid: number) => `PID ${pid}`
@@ -19,16 +20,19 @@ function normalizeDisplays(pids: number[], display?: string[]) {
 
 const isFriendCodeLike = (s: string) => /-/.test(s) || /^\d{12}$/.test(s.replace(/\s+/g, ""))
 
-export function OpenHostProfileRow({ profile, modes }: { profile: OpenHostProfile; modes: OpenHostMode[] }) {
+/** Open Host of one game profile: who can join, and the list that goes with it. */
+export function OpenHostProfileForm({ profile, modes, console }: { profile: OpenHostProfile; modes: OpenHostMode[]; /** Which console the profile is on. */ console: string }) {
   const locked = profile.right_locked
   const [mode, setMode] = useState(profile.mode)
   const [entries, setEntries] = useState(() => profile.list ?? [])
   const [displays, setDisplays] = useState(() => normalizeDisplays(profile.list ?? [], profile.list_display))
   const [input, setInput] = useState("")
+  const [problem, setProblem] = useState("")
   const [busy, setBusy] = useState(false)
+  const name = profile.name || displayFor(profile.pid)
 
-  async function save(next: { mode: string; list: number[]; display: string[]; identifiers?: string[] }) {
-    if (locked) return
+  async function save(next: { mode: string; list: number[]; display: string[]; identifiers?: string[] }): Promise<boolean> {
+    if (locked || busy) return false
     const previous = { mode, entries, displays }
     setMode(next.mode)
     setEntries(next.list)
@@ -46,122 +50,141 @@ export function OpenHostProfileRow({ profile, modes }: { profile: OpenHostProfil
       setMode(response.mode)
       setEntries(list)
       setDisplays(normalizeDisplays(list, response.list_display))
-      toast.success(`Open Host saved for ${profile.name || displayFor(profile.pid)}`)
+      const label = modes.find((m) => m.value === response.mode)?.label
+      toast.success(next.mode === previous.mode ? `List saved for ${name}` : `Open Host for ${name}: ${label}`)
+      return true
     } catch (error) {
       setMode(previous.mode)
       setEntries(previous.entries)
       setDisplays(previous.displays)
       toast.error(errorMessage(error))
+      return false
     } finally {
       setBusy(false)
     }
   }
 
-  function add() {
+  async function add() {
     const raw = input.trim()
-    if (!raw || busy || locked) return
+    if (busy || locked) return
+    const found = playerIdProblem(raw)
+    if (found) return setProblem(found)
     if (isFriendCodeLike(raw)) {
-      setInput("")
-      void save({ mode, list: entries, display: displays, identifiers: [raw] })
+      if (await save({ mode, list: entries, display: displays, identifiers: [raw] })) setInput("")
       return
     }
-    const n = parseInt(raw, 10)
-    if (!Number.isFinite(n) || n <= 0) return void toast.error("Enter a positive profile ID or a friend code like 1234-5678-9012")
-    if (n === profile.pid) return void toast.error("You cannot add your own profile ID")
-    if (entries.includes(n)) return void toast.error(`Profile ID ${n} is already in the list`)
-    setInput("")
-    void save({ mode, list: [...entries, n], display: [...displays, displayFor(n)] })
+    const pid = Number(raw)
+    if (pid === profile.pid) return setProblem("This is your own profile.")
+    if (entries.includes(pid)) return setProblem("This player is already on the list.")
+    if (await save({ mode, list: [...entries, pid], display: [...displays, displayFor(pid)] })) setInput("")
   }
 
   function remove(index: number) {
     void save({ mode, list: entries.filter((_, i) => i !== index), display: displays.filter((_, i) => i !== index) })
   }
 
-  const listEnabled = mode !== "disabled"
-  const details = [`PID ${profile.pid}`, profile.fc && `FC ${profile.fc}`, profile.primary && "primary"].filter(Boolean).join(" · ")
+  const allowList = mode === "whitelist"
+  const inputId = `open-host-add-${profile.pid}`
 
   return (
-    <Item variant="outline" className="flex-col items-stretch gap-3">
-      <div className="flex flex-wrap items-center gap-3">
-        <ItemContent className="min-w-0">
-          <ItemTitle className="flex items-center gap-2">
-            {profile.name || displayFor(profile.pid)}
-            <StatusBadge tone={profile.online ? "success" : "neutral"}>{profile.online ? "online" : "offline"}</StatusBadge>
-          </ItemTitle>
-          <ItemDescription className="font-mono text-xs">{details}</ItemDescription>
-        </ItemContent>
-        <ItemActions>
-          {busy && <Spinner />}
-          <Select value={mode} disabled={busy || locked} onValueChange={(value) => void save({ mode: value, list: entries, display: displays })}>
-            <SelectTrigger className="w-40" aria-label="Open Host mode">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {modes.map((m) => (
-                <SelectItem key={m.value} value={m.value}>
-                  {m.label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </ItemActions>
-      </div>
-      {locked && (
-        <StatusBadge tone="danger" className="w-fit gap-1">
-          <Lock className="size-3" /> Open Host right revoked by a moderator
-        </StatusBadge>
-      )}
-      {listEnabled && (
-        <Field>
-          <FieldLabel>{mode === "whitelist" ? "Whitelist" : "Blacklist"}</FieldLabel>
-          <FieldDescription>
-            {mode === "whitelist"
-              ? "Only these players are auto-friended."
-              : "These players are blocked from auto-friend and from your hosted matches."}
-          </FieldDescription>
-          <div className="flex flex-wrap gap-1.5">
-            {entries.length ? (
-              entries.map((pid, i) => (
-                <Badge key={pid} variant="secondary" className="gap-1 pr-1">
-                  {displays[i] || displayFor(pid)}
-                  {!locked && (
-                    <button
-                      type="button"
-                      className="rounded-sm p-0.5 hover:bg-background/60"
-                      aria-label={`Remove ${displays[i] || displayFor(pid)}`}
-                      disabled={busy}
-                      onClick={() => remove(i)}
-                    >
-                      <X className="size-3" />
-                    </button>
-                  )}
-                </Badge>
-              ))
+    <FormSection
+      title={name}
+      description={
+        <>
+          <span className="flex items-center gap-1 font-mono">
+            {profile.fc ? (
+              <>
+                {profile.fc} <CopyButton value={profile.fc} label="Copy friend code" className="-my-1" />
+              </>
             ) : (
-              <span className="text-sm text-muted-foreground">No entries yet.</span>
+              displayFor(profile.pid)
             )}
-          </div>
-          <InputGroup className="max-w-md">
-            <InputGroupInput
-              value={input}
-              disabled={busy || locked}
-              placeholder="Profile ID or friend code (1234-5678-9012)"
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
+          </span>
+          <span className="block">
+            {console}
+            {profile.primary && ", main profile"}
+          </span>
+          <StatusBadge tone={profile.online ? "success" : "neutral"}>{profile.online ? "Online" : "Offline"}</StatusBadge>
+        </>
+      }
+    >
+      <FieldGroup>
+        {locked && (
+          <Alert>
+            <Lock />
+            <AlertTitle>A moderator turned Open Host off for this profile</AlertTitle>
+            <AlertDescription>Only friends you added can join you. Ask the staff of this server if you think this is a mistake.</AlertDescription>
+          </Alert>
+        )}
+        <RadioGroup
+          value={mode}
+          disabled={busy || locked}
+          aria-label={`Who can join ${name}`}
+          onValueChange={(value) => void save({ mode: value, list: entries, display: displays })}
+          className="grid grid-cols-1 gap-4 sm:grid-cols-3"
+        >
+          {modes.map((m) => {
+            const id = `open-host-${profile.pid}-${m.value}`
+            return (
+              <div key={m.value} className="relative flex flex-col gap-2 rounded-md border border-input p-4 shadow-xs has-data-[state=checked]:border-ring">
+                <div className="flex justify-between gap-2">
+                  {/* The button covers the whole box, so all of it can be clicked. */}
+                  <RadioGroupItem id={id} value={m.value} aria-describedby={`${id}-text`} className="order-1 after:absolute after:inset-0" />
+                  <FieldLabel htmlFor={id}>{m.label}</FieldLabel>
+                </div>
+                <p id={`${id}-text`} className="text-sm text-pretty text-muted-foreground">
+                  {m.description}
+                </p>
+              </div>
+            )
+          })}
+        </RadioGroup>
+        {mode !== "disabled" && (
+          <Field data-invalid={!!problem}>
+            <FieldLabel htmlFor={inputId}>{allowList ? "Players who can join you" : "Players you keep out"}</FieldLabel>
+            <div className="flex gap-2">
+              <PlayerIdInput
+                id={inputId}
+                value={input}
+                disabled={busy || locked}
+                aria-invalid={!!problem}
+                onChange={(value) => {
+                  setInput(value)
+                  setProblem("")
+                }}
+                onKeyDown={(e) => {
+                  if (e.key !== "Enter") return
                   e.preventDefault()
-                  add()
-                }
-              }}
-            />
-            <InputGroupAddon align="inline-end">
-              <InputGroupButton disabled={busy || locked || !input.trim()} onClick={add}>
-                <Plus /> Add
-              </InputGroupButton>
-            </InputGroupAddon>
-          </InputGroup>
-        </Field>
-      )}
-    </Item>
+                  void add()
+                }}
+              />
+              <Button type="button" variant="outline" disabled={busy || locked} onClick={() => void add()}>
+                Add
+              </Button>
+            </div>
+            {problem && <FieldError>{problem}</FieldError>}
+            {entries.length ? (
+              <ul className="scrollbar-thin max-h-80 divide-y overflow-y-auto rounded-lg border text-sm">
+                {entries.map((pid, i) => {
+                  const label = displays[i] || displayFor(pid)
+                  return (
+                    <li key={pid} className="flex min-h-10 items-center justify-between gap-2 py-1 pr-2 pl-3">
+                      <span className="font-mono">{label}</span>
+                      {!locked && (
+                        <Button type="button" size="icon-sm" variant="ghost" aria-label={`Remove ${label}`} disabled={busy} onClick={() => remove(i)}>
+                          <X />
+                        </Button>
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+            ) : (
+              <FieldDescription>{allowList ? "Nobody yet, so only your friends can join." : "Nobody is kept out."}</FieldDescription>
+            )}
+          </Field>
+        )}
+      </FieldGroup>
+    </FormSection>
   )
 }

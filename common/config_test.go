@@ -82,3 +82,24 @@ eventReporting:
 		t.Fatalf("second author = %+v", second.Author)
 	}
 }
+
+func TestDeviceIDModeOfOlderConfigs(t *testing.T) {
+	for text, want := range map[string]string{
+		"serverName: x":                         DeviceIDModeAlways,
+		"allowMultipleDeviceIDs: never":         DeviceIDModeAlways,
+		"allowMultipleDeviceIDs: always":        DeviceIDModeAlways,
+		"allowMultipleDeviceIDs: SameIPAddress": DeviceIDModeSameIPAddress,
+		"allowMultipleDeviceIDs: strict":        DeviceIDModeStrict,
+	} {
+		cfg, err := parseConfig([]byte(text), "config.yml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.AllowMultipleDeviceIDs != want {
+			t.Errorf("%q: got %q, want %q", text, cfg.AllowMultipleDeviceIDs, want)
+		}
+	}
+	if got := DefaultConfig().AllowMultipleDeviceIDs; got != DeviceIDModeSameIPAddress {
+		t.Errorf("new servers start with %q", got)
+	}
+}

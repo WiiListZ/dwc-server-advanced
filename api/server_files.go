@@ -29,7 +29,12 @@ import (
 // game list, …) from Panel → Server. Every operation goes through os.Root,
 // so paths cannot leave the server folder, not even through symlinks.
 
-const serverFilesMaxUpload = 512 << 20
+const (
+	serverFilesMaxUpload = 512 << 20
+
+	// serverFilesUploadTime replaces the short read timeout of the web server.
+	serverFilesUploadTime = 30 * time.Minute
+)
 
 type serverFileEntry struct {
 	Name     string    `json:"name"`
@@ -344,6 +349,7 @@ func HandlePanelServerFileUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(serverFilesUploadTime))
 	r.Body = http.MaxBytesReader(w, r.Body, serverFilesMaxUpload)
 	multipartReader, err := r.MultipartReader()
 	if err != nil {

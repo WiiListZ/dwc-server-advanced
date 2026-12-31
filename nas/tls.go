@@ -102,9 +102,16 @@ func setupRealTLS(privKeyPath string, certsPath string) bool {
 
 	config := tls.Config{
 		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS10,
-		MaxVersion:   tls.VersionTLS12,
+		// TLS 1.0 and the old ciphers are for the games. Browsers pick TLS 1.3
+		// or one of the first ciphers, which also work with ECDSA certificates.
+		MinVersion: tls.VersionTLS10,
 		CipherSuites: []uint16{
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
 			tls.TLS_RSA_WITH_AES_128_CBC_SHA,
 			tls.TLS_RSA_WITH_AES_256_CBC_SHA,
 			tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA,
@@ -144,7 +151,7 @@ func setupExploitWii(config common.Config) error {
 	var ok bool
 	rsaKeyWii, ok = parsedKeyWii.(*rsa.PrivateKey)
 	if !ok {
-		return fmt.Errorf("Wii key %q is not RSA", config.KeyPathWii)
+		return fmt.Errorf("key %q for the Wii is not RSA", config.KeyPathWii)
 	}
 
 	serverCertsRecordWii = []byte{0x16, 0x03, 0x01}
@@ -243,7 +250,7 @@ func setupExploitDS(config common.Config) error {
 	var ok bool
 	rsaKeyDS, ok = parsedKeyDS.(*rsa.PrivateKey)
 	if !ok {
-		return fmt.Errorf("DS key %q is not RSA", config.KeyPathDS)
+		return fmt.Errorf("key %q for the DS is not RSA", config.KeyPathDS)
 	}
 
 	wiiCertDS, err := os.ReadFile(config.WiiCertPathDS)

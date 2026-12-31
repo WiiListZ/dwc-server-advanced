@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/jackc/pgx/v4"
 	"github.com/logrusorgru/aurora/v3"
@@ -185,7 +186,8 @@ func handleStorageRequest(w http.ResponseWriter, r *http.Request) {
 
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		panic(err)
+		logging.Error(moduleName, "Failed to read the request:", err)
+		return
 	}
 
 	logging.Info("SAKE", "Received storage request with SOAPAction:", aurora.Yellow(headerAction), "and body:", aurora.Cyan(string(body)))
@@ -208,7 +210,9 @@ func handleStorageRequest(w http.ResponseWriter, r *http.Request) {
 
 		handler, ok := storageRequestHandlers[xmlName]
 		if !ok {
-			panic("unknown SOAPAction: " + aurora.Cyan(xmlName).String())
+			logging.Error(moduleName, "Unknown SOAPAction:", aurora.Cyan(xmlName))
+			http.Error(w, "unknown SOAPAction", http.StatusBadRequest)
+			return
 		}
 
 		profileId, gameInfo, result := getRequestIdentity(moduleName, soap.Body.Data)
@@ -224,7 +228,9 @@ func handleStorageRequest(w http.ResponseWriter, r *http.Request) {
 
 	out, err := xml.Marshal(response)
 	if err != nil {
-		panic(err)
+		logging.Error(moduleName, "Failed to encode the response:", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
 	}
 
 	logging.Info(moduleName, "Responding with body:", aurora.Cyan(string(out)))
@@ -476,29 +482,7 @@ func searchForRecords(moduleName string, profileId uint32, gameInfo common.GameI
 	}
 
 	// Sort the records now. TODO: This can be done more effectively in the database query.
-	sort.Slice(records, func(l, r int) bool {
-		lVal, lExists := records[l].Fields[request.Sort]
-		rVal, rExists := records[r].Fields[request.Sort]
-		if !lExists || !rExists {
-			// Prioritises the one that exists or goes left if both false
-			return rExists
-		}
-
-		if lVal.Type != database.SakeFieldTypeInt || rVal.Type != database.SakeFieldTypeInt {
-			panic(aurora.Cyan(lVal.Type).String() + " used as sort value")
-		}
-
-		lValInt, err := strconv.ParseInt(lVal.Value, 10, 64)
-		if err != nil {
-			panic(err)
-		}
-		rValInt, err := strconv.ParseInt(rVal.Value, 10, 64)
-		if err != nil {
-			panic(err)
-		}
-
-		return lValInt < rValInt
-	})
+	sortRecords(records, request.Sort)
 
 	// Enforce the maximum number of records after sorting
 	if request.Max > 0 && len(records) > int(request.Max) {
@@ -513,6 +497,45 @@ func searchForRecords(moduleName string, profileId uint32, gameInfo common.GameI
 	logging.Info(moduleName, "Found", aurora.Cyan(len(records)), "records in table", aurora.Cyan(request.TableID), "for profile", aurora.Cyan(profileId), "with filter", aurora.Cyan(request.Filter))
 
 	return StorageResponseBody{SearchForRecordsResponse: &response}
+}
+
+// sortRecords sorts by one field, "name" or "name desc". Records without the
+// field come last.
+func sortRecords(records []database.SakeRecord, order string) {
+	order = strings.TrimSpace(order)
+	if order == "" {
+		return
+	}
+
+	field, direction, _ := strings.Cut(order, " ")
+	descending := strings.EqualFold(strings.TrimSpace(direction), "desc")
+
+	sort.SliceStable(records, func(l, r int) bool {
+		lVal, lExists := records[l].Fields[field]
+		rVal, rExists := records[r].Fields[field]
+		if !lExists || !rExists {
+			return lExists && !rExists
+		}
+
+		if descending {
+			lVal, rVal = rVal, lVal
+		}
+		return isFieldLess(lVal, rVal)
+	})
+}
+
+// isFieldLess compares numbers by value and everything else as text.
+func isFieldLess(l, r database.SakeField) bool {
+	lNumber, lErr := strconv.ParseFloat(l.Value, 64)
+	rNumber, rErr := strconv.ParseFloat(r.Value, 64)
+	if lErr == nil && rErr == nil {
+		return lNumber < rNumber
+	}
+	if (lErr == nil) != (rErr == nil) {
+		// Numbers before text, so the order stays consistent
+		return lErr == nil
+	}
+	return l.Value < r.Value
 }
 
 func getInputFields(moduleName string, request StorageRequestCommon, table *SakeTable, useDefault bool) (map[string]database.SakeField, Result) {
@@ -629,6 +652,8 @@ func (body *StorageResponseBody) setResultTag(xmlName string, result Result) {
 			GetMyRecordsResult: result,
 		}
 	case SakeNamespace + "/SearchForRecords":
-		body.SearchForRecordsResponse = &SearchForRecordsResponse{}
+		body.SearchForRecordsResponse = &SearchForRecordsResponse{
+			SearchForRecordsResult: result,
+		}
 	}
 }

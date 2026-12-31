@@ -50,91 +50,161 @@ func raceEndTestRoom(t *testing.T) (*Group, *Session, *Session) {
 	return group, host, peer
 }
 
-func TestAutoRaceEndSplitsPayloadAndVanillaClients(t *testing.T) {
-	group, host, peer := raceEndTestRoom(t)
+func TestRaceEndCommandGoesOnlyToPayloadClients(t *testing.T) {
+	group, host, _ := raceEndTestRoom(t)
 
 	mutex.Lock()
-	messages, payloadIDs, vanillaIDs := buildMKWRaceAutoEndMessagesLocked(group)
+	messages, payloadIDs, others := buildMKWRacePayloadEndMessagesLocked(group, nil)
 	mutex.Unlock()
 
-	if len(messages) != 2 || len(payloadIDs) != 1 || payloadIDs[0] != 1001 || len(vanillaIDs) != 1 || vanillaIDs[0] != 1002 {
-		t.Fatalf("got %d messages, payload %v, vanilla %v", len(messages), payloadIDs, vanillaIDs)
+	if len(messages) != 1 || messages[0].receiver != host || len(payloadIDs) != 1 || payloadIDs[0] != 1001 || others != 1 {
+		t.Fatalf("got %d messages, payload %v, others %d", len(messages), payloadIDs, others)
 	}
-	for _, msg := range messages {
-		switch msg.receiver {
-		case host:
-			if msg.message[8] != common.MatchWWFCMKWRaceEnd {
-				t.Fatalf("payload client got command 0x%02x", msg.message[8])
-			}
-		case peer:
-			if msg.message[8] != common.MatchServerCloseClient {
-				t.Fatalf("vanilla client got command 0x%02x", msg.message[8])
-			}
-			data, ok := common.DecodeMatchCommand(msg.message[8], msg.message[0x14:], 90)
-			if !ok || data.ServerCloseClient == nil || len(data.ServerCloseClient.ProfileIDs) != 1 || data.ServerCloseClient.ProfileIDs[0] != 1001 {
-				t.Fatalf("SC_CLOSE_CL data = %+v", data.ServerCloseClient)
-			}
-		default:
-			t.Fatal("message sent to an unknown session")
-		}
+	message := messages[0].message
+	if len(message) != 0x14 || message[8] != common.MatchWWFCMKWRaceEnd {
+		t.Fatalf("message = % x, want an empty WWFC_MKW_RACE_END", message)
+	}
+	if data, ok := common.DecodeMatchCommand(message[8], message[0x14:], 90); !ok || data.Command != common.MatchWWFCMKWRaceEnd {
+		t.Fatalf("decoded = %+v, %v", data, ok)
 	}
 }
 
-func TestAutoRaceEndTracksResultsAndFallsBack(t *testing.T) {
-	previousDelay := mkwRaceEndFallbackDelay
-	mkwRaceEndFallbackDelay = time.Hour // the test runs the fallback by hand
-	t.Cleanup(func() { mkwRaceEndFallbackDelay = previousDelay })
+func holdRaceEndResends(t *testing.T) {
+	t.Helper()
+	previousDelay := mkwRaceEndResendDelay
+	mkwRaceEndResendDelay = time.Hour // the tests resend by hand
+	t.Cleanup(func() { mkwRaceEndResendDelay = previousDelay })
+}
 
-	group, _, _ := raceEndTestRoom(t)
+func raceEndStatus(group *Group) *MKWRaceEndStatus {
+	mutex.Lock()
+	defer mutex.Unlock()
+	return mkwRaceEndStatusLocked(group)
+}
+
+func TestRaceEndKeepsTheRoomAndWaitsForTheConsoles(t *testing.T) {
+	holdRaceEndResends(t)
+	group, host, peer := raceEndTestRoom(t)
 
 	ended, ok, message := EndMKWRace("room1", MKWRaceEndModeAuto)
 	if !ok {
 		t.Fatalf("EndMKWRace() failed: %s", message)
 	}
-	if ended.PayloadTargets != 1 || ended.DisconnectTargets != 1 || ended.FallbackSeconds != 3600 {
+	if ended.PayloadTargets != 1 || ended.WaitingPlayers != 1 || ended.DisconnectTargets != 0 || ended.ServerStateReset {
 		t.Fatalf("EndMKWRace() = %+v", ended)
 	}
 
-	mutex.Lock()
-	request := group.mkwRaceEnd
-	status := mkwRaceEndStatusLocked(group)
-	mutex.Unlock()
-	if request == nil || status == nil || status.Mode != MKWRaceEndModeAuto || !request.pending[1001] {
-		t.Fatalf("race end request not tracked: %+v", status)
+	racing := func() bool {
+		mutex.Lock()
+		defer mutex.Unlock()
+		return mkwRaceActive(group)
+	}
+	if !racing() {
+		t.Fatal("race marked as ended before a console confirmed it")
 	}
 
-	ProcessMKWRaceEndReport(1001, "native_timeout")
-	runMKWRaceEndFallback(group, request)
+	mutex.Lock()
+	request := group.mkwRaceEnd
+	mutex.Unlock()
+	if sent := resendMKWRaceEnd(group, request); sent != 1 {
+		t.Fatalf("resent to %d silent players, want 1", sent)
+	}
+
+	ProcessMKWRaceEndReport(1001, "race_decided")
+	if sent := resendMKWRaceEnd(group, request); sent != 0 {
+		t.Fatalf("resent to %d players after the report, want 0", sent)
+	}
+	if status := raceEndStatus(group); status.Finished != 1 || status.Ended || !racing() {
+		t.Fatalf("status after race_decided = %+v, racing %v", status, racing())
+	}
+
+	ProcessMKWRaceEndReport(1001, "finished")
+	if status := raceEndStatus(group); status.Finished != 1 || !status.Ended || status.Results["1001"] != "finished" {
+		t.Fatalf("status after finished = %+v", status)
+	}
 
 	mutex.Lock()
-	status = mkwRaceEndStatusLocked(group)
-	mutex.Unlock()
-	if !status.Fallback || status.Results["1001"] != "native_timeout" || status.Disconnect != 2 {
-		t.Fatalf("after fallback status = %+v", status)
+	defer mutex.Unlock()
+	if state := roomStateFromGroup(group); state != "waiting_for_course_selection" {
+		t.Fatalf("room state = %q", state)
+	}
+	if groups["room1"] != group || !group.players[host] || !group.players[peer] {
+		t.Fatal("ending the race changed the players of the room")
 	}
 }
 
-func TestAutoRaceEndConfirmedSkipsFallback(t *testing.T) {
-	previousDelay := mkwRaceEndFallbackDelay
-	mkwRaceEndFallbackDelay = time.Hour
-	t.Cleanup(func() { mkwRaceEndFallbackDelay = previousDelay })
-
+func TestRaceEndCanBeRequestedAgain(t *testing.T) {
+	holdRaceEndResends(t)
 	group, _, _ := raceEndTestRoom(t)
-	if _, ok, message := EndMKWRace("room1", MKWRaceEndModeAuto); !ok {
-		t.Fatalf("EndMKWRace() failed: %s", message)
+
+	for range 2 {
+		if _, ok, message := EndMKWRace("room1", MKWRaceEndModeAuto); !ok {
+			t.Fatalf("EndMKWRace() failed: %s", message)
+		}
+	}
+
+	// What older payloads report when their own race has ended.
+	ProcessMKWRaceEndReport(1001, "server_decision_message_failed")
+	ProcessMKWRaceEndReport(1001, "native_timeout")
+	if status := raceEndStatus(group); status.Finished != 1 || status.Ended {
+		t.Fatalf("status = %+v", status)
+	}
+}
+
+func TestRaceEndWithoutPayloadLeavesTheRoomAlone(t *testing.T) {
+	group, _, _ := raceEndTestRoom(t)
+	mutex.Lock()
+	logins[1001].PayloadFeatures = false
+	mutex.Unlock()
+
+	if _, ok, message := EndMKWRace("room1", MKWRaceEndModeAuto); ok || message != errNoPayloadInRoom {
+		t.Fatalf("EndMKWRace() = %v, %q", ok, message)
 	}
 
 	mutex.Lock()
-	request := group.mkwRaceEnd
-	mutex.Unlock()
+	defer mutex.Unlock()
+	if !mkwRaceActive(group) || group.mkwRaceEnd != nil {
+		t.Fatal("a refused request changed the room")
+	}
+}
 
-	ProcessMKWRaceEndReport(1001, "finished")
-	runMKWRaceEndFallback(group, request)
+func TestRaceEndSupport(t *testing.T) {
+	holdRaceEndResends(t)
+	group, _, peer := raceEndTestRoom(t)
+	support := func(hostPayload, peerPayload bool, course int) string {
+		mutex.Lock()
+		defer mutex.Unlock()
+		logins[1001].PayloadFeatures, logins[1002].PayloadFeatures = hostPayload, peerPayload
+		group.MKWCourseID = course
+		return mkwRaceEndSupportLocked(group)
+	}
 
+	for _, test := range []struct {
+		host, peer bool
+		course     int
+		want       string
+	}{
+		{true, false, 8, mkwRaceEndReady},
+		{true, true, -1, ""},
+		{false, false, 8, mkwRaceEndNoPayload},
+		{false, false, -1, mkwRaceEndNoPayload},
+		{false, true, -1, mkwRaceEndReady},
+	} {
+		if got := support(test.host, test.peer, test.course); got != test.want {
+			t.Errorf("support(host %v, peer %v, course %d) = %q, want %q", test.host, test.peer, test.course, got, test.want)
+		}
+	}
+
+	// The host cannot report the race, but another player can end it.
+	support(false, true, -1)
+	ended, ok, message := EndMKWRace("room1", MKWRaceEndModeAuto)
+	if !ok || ended.PayloadTargets != 1 || ended.WaitingPlayers != 1 {
+		t.Fatalf("EndMKWRace() = %+v, %v, %q", ended, ok, message)
+	}
 	mutex.Lock()
-	status := mkwRaceEndStatusLocked(group)
+	messages, _, _ := buildMKWRacePayloadEndMessagesLocked(group, nil)
 	mutex.Unlock()
-	if status.Fallback || status.Finished != 1 {
-		t.Fatalf("status = %+v, want finished without fallback", status)
+	if len(messages) != 1 || messages[0].receiver != peer {
+		t.Fatal("the command did not go to the only payload player")
 	}
 }

@@ -1,68 +1,31 @@
-import {
-  CircleAlert,
-  DoorOpen,
-  Flag,
-  Gavel,
-  Ghost,
-  Inbox,
-  LayoutDashboard,
-  LogIn,
-  MessageSquare,
-  Network,
-  Radio,
-  ShieldAlert,
-  Undo2,
-  UserMinus,
-  UserRound,
-  type LucideIcon,
-} from "lucide-react"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { CircleAlert, DoorOpen, ShieldAlert, UserRound } from "lucide-react"
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react"
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts"
-import { toast } from "sonner"
 
+import { CopyButton } from "@/components/copy-button"
 import { SearchInput } from "@/components/filters"
-import { StatusBadge, logLevelTone, type Tone } from "@/components/status-badge"
-import { Badge } from "@/components/ui/badge"
+import { LoadError } from "@/components/load-error"
+import { SidePanel, SidePanelBody, SidePanelDescription, SidePanelFooter, SidePanelHeader, SidePanelTitle } from "@/components/side-panel"
+import { StatusBadge, logLevelTone } from "@/components/status-badge"
+import { TimeAgo } from "@/components/time-ago"
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart"
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
-import { Label } from "@/components/ui/label"
+import { Field, FieldLabel } from "@/components/ui/field"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Separator } from "@/components/ui/separator"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Toggle } from "@/components/ui/toggle"
 import { api, errorMessage, list, type LogEntry } from "@/lib/api"
 import { fmtDate, fmtLogTime, relativeTime } from "@/lib/format"
 import { LOG_TYPES } from "@/lib/rights"
-import { cn } from "@/lib/utils"
+import { eventTarget, eventTargetLabel } from "@/pages/panel/event-list"
+import { LOG_DESCRIPTIONS, logTypeLabel } from "@/pages/panel/log-types"
 import { useLiveArea, usePanel } from "@/pages/panel/panel-context"
 
 const STEP = 60
-
-const TYPE_ICON: Record<string, LucideIcon> = {
-  ban: Gavel,
-  unban: Undo2,
-  kick: UserMinus,
-  message: MessageSquare,
-  match: Flag,
-  security: ShieldAlert,
-  network: Network,
-  ghost: Ghost,
-  session: LogIn,
-  panel: LayoutDashboard,
-  error: CircleAlert,
-}
-
-const toneText: Record<Tone, string> = {
-  success: "text-success",
-  warning: "text-warning",
-  danger: "text-destructive",
-  info: "text-chart-1",
-  neutral: "text-muted-foreground",
-}
 
 function dayKey(date: Date) {
   const pad = (n: number) => String(n).padStart(2, "0")
@@ -73,12 +36,12 @@ function dayLabel(key: string) {
   if (key === dayKey(new Date())) return "Today"
   if (key === dayKey(new Date(Date.now() - 86400_000))) return "Yesterday"
   const [y, m, d] = key.split("-").map(Number)
-  return new Date(y, m - 1, d).toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })
+  return new Date(y, m - 1, d).toLocaleDateString("en", { weekday: "long", month: "long", day: "numeric" })
 }
 
 function shortDay(key: string) {
   const [y, m, d] = key.split("-").map(Number)
-  return new Date(y, m - 1, d).toLocaleDateString(undefined, { month: "short", day: "numeric" })
+  return new Date(y, m - 1, d).toLocaleDateString("en", { month: "short", day: "numeric" })
 }
 
 const DAY_OPTIONS = (() => {
@@ -111,8 +74,9 @@ function parseExtra(extra?: string): [string, string][] {
     .filter(([, v]) => v !== "")
 }
 
-const targetOf = (log: LogEntry) => (log.target_pid || log.target_fc ? { pid: log.target_pid, fc: log.target_fc, name: log.target_name } : null)
-const targetLabel = (log: LogEntry) => log.target_name || (log.target_pid ? `PID ${log.target_pid}` : log.target_fc || "")
+const isAlert = (log: LogEntry) => ["warning", "danger"].includes(logLevelTone(log.level))
+
+const LEVEL_LABELS: Record<string, string> = { success: "Success", info: "Information", warn: "Warning", danger: "Alert", error: "Alert" }
 
 function Histogram({ logs, day }: { logs: LogEntry[]; day: string }) {
   const data = useMemo(() => {
@@ -130,11 +94,11 @@ function Histogram({ logs, day }: { logs: LogEntry[]; day: string }) {
   return (
     <ChartContainer config={{ events: { label: "Events", color: "var(--chart-1)" } }} className="aspect-auto h-28 w-full">
       <BarChart data={data} margin={{ top: 4, left: 0, right: 0, bottom: 0 }}>
-        <CartesianGrid vertical={false} />
+        <CartesianGrid vertical={false} stroke="var(--border)" strokeDasharray="3 4" />
         <XAxis dataKey="label" tickLine={false} axisLine={false} interval="preserveStartEnd" minTickGap={12} tick={{ fontSize: 10 }} />
         <YAxis hide allowDecimals={false} />
-        <ChartTooltip cursor={false} content={<ChartTooltipContent hideIndicator />} />
-        <Bar dataKey="events" fill="var(--color-events)" radius={3} isAnimationActive={false} />
+        <ChartTooltip content={<ChartTooltipContent hideIndicator />} />
+        <Bar dataKey="events" fill="var(--color-events)" radius={[4, 4, 0, 0]} maxBarSize={28} isAnimationActive={false} />
       </BarChart>
     </ChartContainer>
   )
@@ -142,140 +106,129 @@ function Histogram({ logs, day }: { logs: LogEntry[]; day: string }) {
 
 function EventRow({ log, onOpen }: { log: LogEntry; onOpen: () => void }) {
   const { openPlayer } = usePanel()
-  const tone = logLevelTone(log.level)
-  const Icon = TYPE_ICON[log.type] ?? Inbox
-  const target = targetOf(log)
+  const target = eventTarget(log)
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      onClick={onOpen}
-      onKeyDown={(e) => e.key === "Enter" && onOpen()}
-      className="group flex cursor-pointer items-start gap-3 rounded-lg px-3 py-2.5 transition-colors hover:bg-muted/50 focus-visible:bg-muted/50 focus-visible:outline-none"
+    <TableRow
+      className="cursor-pointer"
+      onClick={(event) => {
+        // The player and the summary have their own buttons.
+        if (!(event.target as HTMLElement).closest("button")) onOpen()
+      }}
     >
-      <Icon className={cn("mt-0.5 size-4 shrink-0", toneText[tone])} />
-      <div className="grid min-w-0 flex-1 gap-1">
-        <p className="text-sm leading-snug">
+      <TableCell className="px-3 py-2.5 align-top text-muted-foreground tabular-nums">
+        <time dateTime={log.created} title={`${fmtDate(log.created)} (${relativeTime(log.created)})`}>
+          {fmtLogTime(log.created).slice(11, 16)}
+        </time>
+      </TableCell>
+      <TableCell className="px-3 py-2.5 align-top max-sm:hidden">
+        <StatusBadge tone={logLevelTone(log.level)}>{logTypeLabel(log.type)}</StatusBadge>
+      </TableCell>
+      <TableCell className="px-3 py-2.5 align-top whitespace-normal">
+        <p>
           {target && (
-            <button
-              type="button"
-              className="mr-1.5 font-semibold hover:underline"
-              onClick={(e) => {
-                e.stopPropagation()
-                openPlayer(target)
-              }}
-            >
-              {targetLabel(log)}
+            <button type="button" className="mr-1.5 rounded-sm font-medium underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none" onClick={() => openPlayer(target)}>
+              {eventTargetLabel(log)}
             </button>
           )}
-          <span className={cn(!target && "font-medium")}>{log.summary}</span>
+          <button type="button" className="rounded-sm text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none" onClick={onOpen}>
+            {log.summary}
+          </button>
         </p>
-        {(log.reason || log.moderator || log.room_id) && (
-          <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-            {log.reason && <span className="max-w-full truncate">“{log.reason}”</span>}
-            {log.moderator && (
-              <Badge variant="outline" className="h-5 gap-1 px-1.5 font-normal">
-                <UserRound className="size-3" /> {log.moderator}
-              </Badge>
-            )}
-            {log.room_id && (
-              <Badge variant="outline" className="h-5 gap-1 px-1.5 font-mono font-normal">
-                <DoorOpen className="size-3" /> {log.room_id}
-              </Badge>
-            )}
-          </div>
-        )}
-      </div>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <span className="shrink-0 pt-0.5 text-xs text-muted-foreground tabular-nums">{fmtLogTime(log.created).slice(11, 16)}</span>
-        </TooltipTrigger>
-        <TooltipContent>
-          {fmtDate(log.created)} · {relativeTime(log.created)}
-        </TooltipContent>
-      </Tooltip>
-    </div>
+        {log.reason && <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">{log.reason}</p>}
+      </TableCell>
+      <TableCell className="px-3 py-2.5 align-top text-muted-foreground max-xl:hidden">{log.moderator || "-"}</TableCell>
+      <TableCell className="px-3 py-2.5 align-top font-mono text-xs text-muted-foreground max-xl:hidden">{log.room_id || "-"}</TableCell>
+    </TableRow>
   )
 }
 
-function EventSheet({ log, onClose }: { log: LogEntry | null; onClose: () => void }) {
+function EventPanel({ log, onClose }: { log: LogEntry | null; onClose: () => void }) {
   const { openPlayer, openRoom, dashboard } = usePanel()
-  if (!log) return null
-  const tone = logLevelTone(log.level)
-  const Icon = TYPE_ICON[log.type] ?? Inbox
-  const target = targetOf(log)
-  const typeLabel = LOG_TYPES.find((t) => t.key === log.type)?.label ?? log.type
-  const roomOpen = log.room_id && dashboard.rooms.some((r) => r.id === log.room_id)
+  // The last event stays visible while the panel slides away.
+  const [shown, setShown] = useState(log)
+  if (log && log !== shown) setShown(log)
+  if (!shown) return null
+  const target = eventTarget(shown)
+  const roomOpen = shown.room_id && dashboard.rooms.some((r) => r.id === shown.room_id)
   const fields: [string, React.ReactNode][] = [
-    ["Time", `${fmtDate(log.created)} (${relativeTime(log.created)})`],
-    ["Category", typeLabel],
-    ["Player", target ? `${targetLabel(log)}${log.target_fc ? ` · FC ${log.target_fc}` : ""}${log.target_pid ? ` · PID ${log.target_pid}` : ""}` : null],
-    ["Moderator", log.moderator],
-    ["Room", log.room_id],
-    ["Reason", log.reason],
-    ["Note", log.note],
-    ["Expires", log.expires ? fmtDate(log.expires) : null],
-    ["Terms of service", log.tos ? "Yes" : null],
-    ...parseExtra(log.extra).map(([k, v]) => [k.charAt(0).toUpperCase() + k.slice(1), v] as [string, string]),
+    ["Time", <TimeAgo key="time" value={shown.created}>{fmtDate(shown.created)}</TimeAgo>],
+    ["Severity", LEVEL_LABELS[shown.level] ?? "Information"],
+    ["Player", target && eventTargetLabel(shown)],
+    ["Friend code", shown.target_fc && <Code value={shown.target_fc} label="Copy friend code" />],
+    ["Profile ID", shown.target_pid && <Code value={String(shown.target_pid)} label="Copy profile ID" />],
+    ["Moderator", shown.moderator],
+    ["Room", shown.room_id && <Code value={shown.room_id} label="Copy room ID" />],
+    ["Reason", shown.reason],
+    ["Note", shown.note],
+    ["Expires", shown.expires ? fmtDate(shown.expires) : null],
+    ...parseExtra(shown.extra).map(([k, v]) => [k.charAt(0).toUpperCase() + k.slice(1), v] as [string, string]),
   ]
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader className="gap-3">
-          <Icon className={cn("size-6", toneText[tone])} />
-          <DialogTitle className="text-lg leading-snug">{log.summary}</DialogTitle>
-          <DialogDescription className="flex flex-wrap gap-1.5">
-            <StatusBadge tone={tone}>{typeLabel}</StatusBadge>
-            <Badge variant="outline">{log.level || "info"}</Badge>
-          </DialogDescription>
-        </DialogHeader>
-        <Separator />
-        <dl className="grid max-h-[50vh] gap-3 overflow-y-auto text-sm">
+    <SidePanel open={!!log} onClose={onClose}>
+      <SidePanelHeader>
+        <div className="grid justify-items-start gap-3 pr-8 text-left">
+          <StatusBadge tone={logLevelTone(shown.level)}>{logTypeLabel(shown.type)}</StatusBadge>
+          <div className="grid gap-1.5">
+            <SidePanelTitle className="text-balance">{shown.summary}</SidePanelTitle>
+            <SidePanelDescription>{relativeTime(shown.created)}</SidePanelDescription>
+          </div>
+        </div>
+      </SidePanelHeader>
+      <SidePanelBody>
+        <dl className="divide-y rounded-lg border text-sm">
           {fields
             .filter(([, v]) => v)
-            .map(([k, v]) => (
-              <div key={k} className="grid grid-cols-[7.5rem_1fr] gap-3">
+            .map(([k, v], i) => (
+              <div key={`${k}-${i}`} className="grid min-h-10 grid-cols-[7.5rem_minmax(0,1fr)] items-center gap-3 px-3 py-2">
                 <dt className="text-muted-foreground">{k}</dt>
                 <dd className="font-medium break-words">{v}</dd>
               </div>
             ))}
         </dl>
-        <DialogFooter className="flex-wrap sm:flex-row">
-          {target && (
-            <Button
-              className="flex-1"
-              onClick={() => {
-                onClose()
-                openPlayer(target)
-              }}
-            >
-              <UserRound data-icon="inline-start" /> Open player
-            </Button>
-          )}
-          {roomOpen && (
-            <Button
-              variant="outline"
-              className="flex-1"
-              onClick={() => {
-                onClose()
-                openRoom(log.room_id!)
-              }}
-            >
-              <DoorOpen data-icon="inline-start" /> Open room
-            </Button>
-          )}
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+      </SidePanelBody>
+      <SidePanelFooter>
+        {target && (
+          <Button
+            onClick={() => {
+              onClose()
+              openPlayer(target)
+            }}
+          >
+            <UserRound data-icon="inline-start" /> Open player
+          </Button>
+        )}
+        {roomOpen && (
+          <Button
+            variant="outline"
+            onClick={() => {
+              onClose()
+              openRoom(shown.room_id!)
+            }}
+          >
+            <DoorOpen data-icon="inline-start" /> Open room
+          </Button>
+        )}
+      </SidePanelFooter>
+    </SidePanel>
+  )
+}
+
+function Code({ value, label }: { value: string; label: string }) {
+  return (
+    <span className="inline-flex items-center gap-1 font-mono">
+      {value} <CopyButton value={value} label={label} />
+    </span>
   )
 }
 
 export function ActivitySection() {
-  const { activityQuery, setActivityQuery } = usePanel()
+  const { activityQuery, setActivityQuery, session, account, isOwner, navigate } = usePanel()
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [loading, setLoading] = useState(true)
   const [day, setDay] = useState("all")
   const [type, setType] = useState("all")
+  const [alertsOnly, setAlertsOnly] = useState(false)
+  const [error, setError] = useState("")
   const [live, setLive] = useState(true)
   const [limit, setLimit] = useState(STEP)
   const [selected, setSelected] = useState<LogEntry | null>(null)
@@ -284,8 +237,9 @@ export function ActivitySection() {
     setLoading(true)
     try {
       setLogs(list(await api<LogEntry[]>(`/api/panel/logs${rangeFor(day)}`)))
-    } catch (error) {
-      toast.error(errorMessage(error))
+      setError("")
+    } catch (err) {
+      setError(errorMessage(err))
     } finally {
       setLoading(false)
     }
@@ -294,14 +248,15 @@ export function ActivitySection() {
     void load()
   }, [load])
   useLiveArea("logs", () => live && void load())
-  useEffect(() => setLimit(STEP), [type, activityQuery, day])
+  useEffect(() => setLimit(STEP), [type, alertsOnly, activityQuery, day])
 
   const searched = useMemo(() => {
     const q = activityQuery.trim().toLowerCase()
     return logs
+      .filter((log) => !alertsOnly || isAlert(log))
       .filter((log) => !q || [log.summary, log.moderator, log.target_name, log.target_fc, log.target_pid, log.room_id, log.reason, log.note, log.extra].some((v) => String(v ?? "").toLowerCase().includes(q)))
       .sort((a, b) => new Date(b.created).getTime() - new Date(a.created).getTime())
-  }, [logs, activityQuery])
+  }, [logs, activityQuery, alertsOnly])
 
   const counts = useMemo(() => {
     const map = new Map<string, number>()
@@ -321,124 +276,134 @@ export function ActivitySection() {
     return out
   }, [rows, limit])
 
-  const categories = [{ key: "all", label: "All events", icon: Inbox, count: searched.length }, ...LOG_TYPES.map((t) => ({ key: t.key, label: t.label, icon: TYPE_ICON[t.key] ?? Inbox, count: counts.get(t.key) ?? 0 }))]
+  const visibleTypes = LOG_TYPES.filter((t) => isOwner || account.rights.log_types?.includes(t.key))
+  const categories = [{ key: "all", label: "All events", count: searched.length }, ...visibleTypes.map((t) => ({ key: t.key, label: t.label, count: counts.get(t.key) ?? 0 }))]
 
   return (
-    <div className="grid gap-4 lg:grid-cols-[230px_1fr]">
-      <aside className="grid h-fit gap-4 lg:sticky lg:top-20">
-        <div className="lg:hidden">
-          <Select value={type} onValueChange={setType}>
-            <SelectTrigger className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {categories.map((c) => (
-                <SelectItem key={c.key} value={c.key}>
-                  {c.label} ({c.count})
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-        <nav className="hidden gap-0.5 lg:grid">
+    <div className="grid gap-6">
+      {session.features?.event_log === false && (
+        <Alert>
+          <CircleAlert />
+          <AlertTitle>Event recording is off</AlertTitle>
+          <AlertDescription>
+            Security alerts, network events, logins, and matches are not saved. {isOwner ? "Turn on “Store events in the database” in the server settings." : "The owner can turn this on in the server settings."}
+          </AlertDescription>
+          {isOwner && (
+            <AlertAction>
+              <Button size="sm" variant="outline" onClick={() => navigate("server", "events")}>
+                Settings
+              </Button>
+            </AlertAction>
+          )}
+        </Alert>
+      )}
+      <Tabs value={type} onValueChange={setType} orientation="vertical" className="grid items-start gap-6 lg:grid-cols-[13rem_minmax(0,1fr)]">
+        <Select value={type} onValueChange={setType}>
+          <SelectTrigger className="w-full lg:hidden" aria-label="Category">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {categories.map((c) => (
+              <SelectItem key={c.key} value={c.key}>
+                {c.label} ({c.count})
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <TabsList variant="line" className="sticky top-20 w-full items-stretch max-lg:hidden" aria-label="Categories">
           {categories.map((c) => (
-            <button
-              key={c.key}
-              type="button"
-              onClick={() => setType(c.key)}
-              className={cn(
-                "flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-sm text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground",
-                type === c.key && "bg-muted font-medium text-foreground",
-                c.count === 0 && type !== c.key && "opacity-50",
-              )}
-            >
-              <c.icon className="size-4" />
-              <span className="flex-1 text-left">{c.label}</span>
-              <span className="text-xs tabular-nums">{c.count}</span>
-            </button>
+            <TabsTrigger key={c.key} value={c.key} className="h-9 flex-none justify-between! px-3">
+              {c.label}
+              <span className="text-xs text-muted-foreground tabular-nums">{c.count}</span>
+            </TabsTrigger>
           ))}
-        </nav>
-        <Separator className="hidden lg:block" />
-        <div className="flex items-center justify-between gap-2 px-1">
-          <Label htmlFor="activity-live" className="flex items-center gap-1.5 text-sm">
-            <Radio className={cn("size-3.5", live && "animate-pulse text-success")} /> Live updates
-          </Label>
-          <Switch id="activity-live" checked={live} onCheckedChange={setLive} />
-        </div>
-      </aside>
+        </TabsList>
 
-      <div className="grid min-w-0 content-start gap-4">
-        <Card className="gap-3">
-          <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center">
-            <div className="grid flex-1 gap-1">
-              <CardTitle className="flex items-center gap-2">
-                {rows.length} event{rows.length === 1 ? "" : "s"} {loading && <Spinner />}
-              </CardTitle>
-              <CardDescription>{day === "all" ? "Per day, last 14 days" : `Per hour, ${dayLabel(day).toLowerCase()}`}</CardDescription>
-            </div>
-            <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row">
-              <SearchInput value={activityQuery} onChange={setActivityQuery} placeholder="Player, moderator, reason, room" className="sm:w-64" />
-              <Select value={day} onValueChange={setDay}>
-                <SelectTrigger className="w-full sm:w-40">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {DAY_OPTIONS.map((d) => (
-                    <SelectItem key={d.value} value={d.value}>
-                      {d.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          </CardHeader>
-          <CardContent>
+        <TabsContent value={type} className="grid min-w-0 gap-4">
+          {error && <LoadError title="The activity log could not be loaded" message={error} onRetry={() => void load()} />}
+          <div className="flex flex-wrap items-center gap-2">
+            <SearchInput value={activityQuery} onChange={setActivityQuery} placeholder="Player, moderator, reason, room" />
+            <Select value={day} onValueChange={setDay}>
+              <SelectTrigger className="flex-1 sm:w-44 sm:flex-none" aria-label="Period">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {DAY_OPTIONS.map((d) => (
+                  <SelectItem key={d.value} value={d.value}>
+                    {d.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Toggle variant="outline" pressed={alertsOnly} onPressedChange={setAlertsOnly}>
+              <ShieldAlert /> Only alerts
+            </Toggle>
+            <Field orientation="horizontal" className="w-auto sm:ml-auto">
+              <Switch id="live-updates" checked={live} onCheckedChange={setLive} />
+              <FieldLabel htmlFor="live-updates" className="font-normal">
+                Live updates
+              </FieldLabel>
+            </Field>
+          </div>
+          <div className="grid gap-3 rounded-lg border p-4">
+            <p className="text-sm text-muted-foreground">
+              <span className="font-medium text-foreground tabular-nums">
+                {rows.length} event{rows.length === 1 ? "" : "s"}
+              </span>{" "}
+              · {LOG_DESCRIPTIONS[type] ?? (day === "all" ? "Each day of the last 14 days." : `Each hour of ${dayLabel(day).toLowerCase()}.`)}
+            </p>
             <Histogram logs={rows} day={day} />
-          </CardContent>
-        </Card>
-
-        <Card className="gap-0 py-2">
-          <CardContent className="px-2">
-            {groups.length ? (
-              <>
+          </div>
+          <div className="overflow-hidden rounded-lg border">
+            <Table>
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead className="w-16 px-3">Time</TableHead>
+                  <TableHead className="w-44 px-3 max-sm:hidden">Category</TableHead>
+                  <TableHead className="px-3">Event</TableHead>
+                  <TableHead className="px-3 max-xl:hidden">Moderator</TableHead>
+                  <TableHead className="px-3 max-xl:hidden">Room</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
                 {groups.map((group) => (
-                  <section key={group.day} className="grid gap-0.5 py-1">
-                    <div className="flex items-center gap-3 px-3 pt-2 pb-1">
-                      <span className="text-xs font-semibold text-muted-foreground">{dayLabel(group.day)}</span>
-                      <Separator className="flex-1" />
-                      <span className="text-xs text-muted-foreground tabular-nums">{group.entries.length}</span>
-                    </div>
+                  <Fragment key={group.day}>
+                    <TableRow className="bg-muted/50 hover:bg-muted/50">
+                      <TableCell colSpan={5} className="px-3 py-2 font-semibold">
+                        {dayLabel(group.day)}
+                        <span className="ml-2 font-normal text-muted-foreground tabular-nums">{group.entries.length}</span>
+                      </TableCell>
+                    </TableRow>
                     {group.entries.map((log) => (
                       <EventRow key={log.id} log={log} onOpen={() => setSelected(log)} />
                     ))}
-                  </section>
+                  </Fragment>
                 ))}
-                <div className="flex flex-col items-center gap-2 py-3">
-                  {rows.length > limit && (
-                    <Button variant="outline" size="sm" onClick={() => setLimit(limit + STEP)}>
-                      Show {Math.min(STEP, rows.length - limit)} more
-                    </Button>
-                  )}
-                  <span className="text-xs text-muted-foreground">
-                    {Math.min(limit, rows.length)} of {rows.length}
-                  </span>
-                </div>
-              </>
-            ) : (
-              <Empty className="py-20">
-                <EmptyHeader>
-                  <EmptyMedia variant="icon">
-                    <Inbox />
-                  </EmptyMedia>
-                  <EmptyTitle>{loading ? "Loading events…" : "No events"}</EmptyTitle>
-                  <EmptyDescription>Nothing matches this period and filter.</EmptyDescription>
-                </EmptyHeader>
-              </Empty>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-      <EventSheet log={selected} onClose={() => setSelected(null)} />
+                {!groups.length && (
+                  <TableRow className="hover:bg-transparent">
+                    <TableCell colSpan={5} className="h-28 text-center whitespace-normal text-muted-foreground">
+                      {loading ? <Spinner className="mx-auto" /> : activityQuery || alertsOnly || day !== "all" ? "Nothing matches these filters." : "No events yet. New ones show up here on their own."}
+                    </TableCell>
+                  </TableRow>
+                )}
+              </TableBody>
+            </Table>
+          </div>
+          {rows.length > 0 && (
+            <div className="flex items-center justify-between gap-3 text-sm text-muted-foreground">
+              <p aria-live="polite">
+                Showing {Math.min(limit, rows.length)} of {rows.length} events
+              </p>
+              {rows.length > limit && (
+                <Button variant="outline" size="sm" onClick={() => setLimit(limit + STEP)}>
+                  Show {Math.min(STEP, rows.length - limit)} more
+                </Button>
+              )}
+            </div>
+          )}
+        </TabsContent>
+      </Tabs>
+      <EventPanel log={selected} onClose={() => setSelected(null)} />
     </div>
   )
 }

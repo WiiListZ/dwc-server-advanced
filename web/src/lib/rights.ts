@@ -1,58 +1,50 @@
 import type { Account, RightKey, Rights } from "@/lib/api"
 
-export type RightItem = { id: string; label: string; keys: RightKey[]; logsToggle?: boolean }
-export type RightGroup = { title: string; items: RightItem[] }
+export type RightItem = { id: string; label: string; hint?: string; keys: RightKey[]; logsToggle?: boolean }
+export type RightGroup = { title: string; description: string; items: RightItem[] }
 
 export const RIGHT_GROUPS: RightGroup[] = [
   {
-    title: "Ban and kick",
+    title: "Players",
+    description: "What they can do to a player.",
     items: [
-      { id: "public_ban_kick", label: "Kick and ban on public rooms.", keys: ["ban", "kick"] },
-      { id: "unban", label: "Unban users.", keys: ["unban"] },
-      { id: "private_kick", label: "Kick on my private rooms.", keys: ["private_room_kick"] },
+      { id: "public_ban_kick", label: "Ban and kick players", keys: ["ban", "kick"] },
+      { id: "unban", label: "Lift bans", keys: ["unban"] },
+      { id: "message", label: "Send login messages", hint: "Shown in the game at the next login.", keys: ["message"] },
+      { id: "private_kick", label: "Kick from own private rooms", hint: "On the public page, as the host of the room.", keys: ["private_room_kick"] },
     ],
   },
   {
-    title: "Communication",
-    items: [{ id: "message", label: "Send login messages to users.", keys: ["message"] }],
-  },
-  {
-    title: "Matchmaking rooms",
+    title: "Rooms",
+    description: "What they can do to the open rooms.",
     items: [
-      { id: "manage_rooms_create", label: "Create matchmaking rooms from the moderation panel.", keys: ["manage_rooms_create"] },
-      { id: "manage_rooms_join", label: "Force profiles to join matchmaking rooms from the moderation panel.", keys: ["manage_rooms_join"] },
-      { id: "manage_rooms_delete", label: "Delete matchmaking rooms from the moderation panel.", keys: ["manage_rooms_delete"] },
-      { id: "manage_rooms_end_game", label: "End started Mario Kart Wii races and return rooms to track selection.", keys: ["manage_rooms_end_game"] },
+      { id: "manage_rooms_create", label: "Create rooms", keys: ["manage_rooms_create"] },
+      { id: "manage_rooms_join", label: "Pull a player into a room", keys: ["manage_rooms_join"] },
+      { id: "manage_rooms_delete", label: "Delete rooms", hint: "Kicks everyone inside.", keys: ["manage_rooms_delete"] },
+      { id: "manage_rooms_end_game", label: "End running Mario Kart Wii races", keys: ["manage_rooms_end_game"] },
     ],
   },
   {
-    title: "Visibility",
+    title: "Open Host",
+    description: "Every account has this right unless you take it away.",
+    items: [{ id: "open_host", label: "Use Open Host", hint: "Lets others join them with just a friend code.", keys: ["open_host"] }],
+  },
+  {
+    title: "Panel pages",
+    description: "What they can look at.",
     items: [
-      { id: "view_users", label: "View online users in the moderation panel.", keys: ["view_users"] },
-      { id: "view_bans", label: "View the ban list in the moderation panel.", keys: ["view_bans"] },
-      { id: "view_reports", label: "View player reports in the moderation panel.", keys: ["view_reports"] },
+      { id: "view_users", label: "Players online", keys: ["view_users"] },
+      { id: "view_bans", label: "Ban list with moderator notes", keys: ["view_bans"] },
+      { id: "view_reports", label: "Player reports", hint: "They can also dismiss them.", keys: ["view_reports"] },
+      { id: "view_logs", label: "Activity log", hint: "Only the categories picked below.", keys: ["view_logs"], logsToggle: true },
     ],
   },
   {
-    title: "Logs access",
-    items: [{ id: "view_logs", label: "View moderator logs.", keys: ["view_logs"], logsToggle: true }],
-  },
-  {
-    title: "Mario Kart Wii",
-    items: [{ id: "manage_ghosts", label: "Manage ghosts and rankings.", keys: ["manage_ghosts"] }],
-  },
-  {
-    title: "Games",
-    items: [{ id: "manage_games", label: "Disable and re-enable games on the service.", keys: ["manage_games"] }],
-  },
-  {
-    title: "Miscellaneous",
+    title: "Content",
+    description: "Rankings and blocked games.",
     items: [
-      {
-        id: "open_host",
-        label: "Open Host: auto-friend strangers so they can join hosted matches without manual approval.",
-        keys: ["open_host"],
-      },
+      { id: "manage_ghosts", label: "Manage Mario Kart Wii ghosts and rankings", keys: ["manage_ghosts"] },
+      { id: "manage_games", label: "Block and unblock games", keys: ["manage_games"] },
     ],
   },
 ]
@@ -105,17 +97,6 @@ export const EMPTY_RIGHTS: Rights = {
   log_types: [],
 }
 
-export function rightsSummary(account: Account): string[] {
-  const rights = account.rights ?? EMPTY_RIGHTS
-  const lines: string[] = []
-  for (const group of RIGHT_GROUPS) {
-    for (const item of group.items) {
-      if (item.keys.some((key) => rights[key])) lines.push(item.label)
-    }
-  }
-  if (rights.view_logs && rights.log_types?.length) {
-    const labels = LOG_TYPES.filter((t) => rights.log_types.includes(t.key)).map((t) => t.label)
-    if (labels.length) lines.push("Visible log types: " + labels.join(", "))
-  }
-  return lines
+export function rightsCount(account: Account): number {
+  return RIGHT_GROUPS.flatMap((group) => group.items).filter((item) => item.keys.some((key) => account.rights?.[key])).length
 }

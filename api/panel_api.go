@@ -15,6 +15,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -48,6 +49,11 @@ const (
 type panelCredentialsRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
+}
+
+type panelSetupRequest struct {
+	panelCredentialsRequest
+	SetupCode string `json:"setup_code"`
 }
 
 type panelBanRequest struct {
@@ -155,8 +161,12 @@ func HandlePanelSession(w http.ResponseWriter, r *http.Request) {
 	response := map[string]any{
 		"authenticated":  authenticated,
 		"setup_required": setupRequired,
+		// The first visitor of a new server must prove access to its console
+		"setup_code_required": setupRequired && !requestFromThisMachine(r),
 		"features": map[string]bool{
 			"profiles": profilesEnabled(),
+			// Without it the activity log misses network and security events
+			"event_log": common.GetConfig().EventReporting.LogToDatabase,
 		},
 	}
 	if authenticated {
@@ -186,24 +196,31 @@ func HandlePanelSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req, ok := readCredentials(w, r)
+	req := panelSetupRequest{}
+	if !readPanelJSON(w, r, &req) {
+		return
+	}
+
+	if !requestFromThisMachine(r) {
+		key := clientKey(r)
+		now := time.Now()
+		if wait := setupLimiter.retryAfter(key, now); wait > 0 {
+			writeTooManyAttempts(w, wait)
+			return
+		}
+		if !isSetupCode(req.SetupCode) {
+			setupLimiter.add(key, now)
+			writePanelError(w, http.StatusForbidden, "wrong setup code: it is printed in the server console")
+			return
+		}
+	}
+
+	account, ok := createPanelAccount(w, req.panelCredentialsRequest, "owner", "")
 	if !ok {
 		return
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
-	if err != nil {
-		writePanelError(w, http.StatusInternalServerError, "failed to hash password")
-		return
-	}
-
-	account, err := db.CreatePanelAccount(req.Username, hash, "owner")
-	if err != nil {
-		writePanelError(w, http.StatusConflict, "failed to create owner account")
-		return
-	}
-
-	if !startPanelSession(w, account) {
+	if !startPanelSession(w, r, account) {
 		return
 	}
 
@@ -223,20 +240,55 @@ func HandlePanelLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	address := clientAddress(r)
+	addressKey := clientKey(r)
+	loginKey := addressKey + "|" + strings.ToLower(req.Username)
+	now := time.Now()
+	if wait := max(loginLimiter.retryAfter(loginKey, now), loginAddressLimiter.retryAfter(addressKey, now)); wait > 0 {
+		writeTooManyAttempts(w, wait)
+		return
+	}
+
 	account, passwordHash, exists, err := db.GetPanelAccountByUsername(req.Username)
 	if err != nil {
 		writePanelError(w, http.StatusInternalServerError, "failed to read account")
 		return
 	}
+	if !exists {
+		passwordHash = unknownAccountHash()
+	}
 
-	if !exists || bcrypt.CompareHashAndPassword(passwordHash, []byte(req.Password)) != nil {
+	if bcrypt.CompareHashAndPassword(passwordHash, []byte(req.Password)) != nil || !exists {
+		blocked := loginLimiter.add(loginKey, now)
+		blocked = loginAddressLimiter.add(addressKey, now) || blocked
+
+		reason := "Wrong password"
+		if !exists {
+			reason = "Unknown username"
+		}
+		logging.EventThrottled("panel_login_failed:"+loginKey, securityEventInterval, "panel_login_failed", map[string]any{
+			"username":   req.Username,
+			"ip_address": address,
+			"reason":     reason,
+		})
+		if blocked {
+			logging.Event("panel_login_blocked", map[string]any{
+				"username":   req.Username,
+				"ip_address": address,
+			})
+		}
 		writePanelError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
+	loginLimiter.clear(loginKey)
 
-	if !startPanelSession(w, account) {
+	if !startPanelSession(w, r, account) {
 		return
 	}
+	logging.Event("panel_logged_in", map[string]any{
+		"username":   account.Username,
+		"ip_address": address,
+	})
 
 	writePanelJSON(w, http.StatusOK, map[string]any{
 		"success": true,
@@ -264,19 +316,20 @@ func HandlePanelRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
-	if err != nil {
-		writePanelError(w, http.StatusInternalServerError, "failed to hash password")
+	key := clientKey(r)
+	now := time.Now()
+	if wait := registerLimiter.retryAfter(key, now); wait > 0 {
+		writeTooManyAttempts(w, wait)
 		return
 	}
 
-	account, err := db.CreatePanelAccount(req.Username, hash, "player")
-	if err != nil {
-		writePanelError(w, http.StatusConflict, "failed to create player account")
+	account, ok := createPanelAccount(w, req, "player", "")
+	if !ok {
 		return
 	}
+	registerLimiter.add(key, now)
 
-	if !startPanelSession(w, account) {
+	if !startPanelSession(w, r, account) {
 		return
 	}
 
@@ -301,6 +354,7 @@ func HandlePanelLogout(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
+		Secure:   requestIsHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 
@@ -333,15 +387,8 @@ func HandlePanelAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
-		if err != nil {
-			writePanelError(w, http.StatusInternalServerError, "failed to hash password")
-			return
-		}
-
-		created, err := db.CreatePanelAccount(req.Username, hash, "moderator")
-		if err != nil {
-			writePanelError(w, http.StatusConflict, "failed to create moderator account")
+		created, ok := createPanelAccount(w, req, "moderator", account.Username)
+		if !ok {
 			return
 		}
 
@@ -358,9 +405,18 @@ func HandlePanelAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		previous, found, err := db.GetPanelAccountByID(req.AccountID)
+		if err != nil {
+			writePanelError(w, http.StatusInternalServerError, "failed to read account")
+			return
+		}
+		if !found {
+			writePanelError(w, http.StatusNotFound, "account not found")
+			return
+		}
+
 		var updated database.PanelAccount
 		var changed bool
-		var err error
 		if req.Rights != nil {
 			updated, changed, err = db.UpdatePanelAccountRights(req.AccountID, *req.Rights)
 		} else {
@@ -384,8 +440,18 @@ func HandlePanelAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		syncLinkedConsoleOpenHostRight(updated)
+		// Only a change reaches the linked profiles, so the permission of a single
+		// profile set by the owner survives other edits of the account.
+		if previous.Rights.OpenHost != updated.Rights.OpenHost {
+			applyOpenHostRight(updated, updated.Rights.OpenHost)
+		}
 
+		logging.Event("panel_account_updated", map[string]any{
+			"username":      updated.Username,
+			"previous_role": previous.Role,
+			"role":          updated.Role,
+			"moderator":     account.Username,
+		})
 		writePanelJSON(w, http.StatusOK, updated)
 
 	case http.MethodDelete:
@@ -402,6 +468,12 @@ func HandlePanelAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		target, _, err := db.GetPanelAccountByID(req.AccountID)
+		if err != nil {
+			writePanelError(w, http.StatusInternalServerError, "failed to read account")
+			return
+		}
+
 		deleted, err := db.DeletePanelAccount(req.AccountID)
 		if err != nil {
 			writePanelError(w, http.StatusInternalServerError, "failed to delete account")
@@ -414,6 +486,7 @@ func HandlePanelAccounts(w http.ResponseWriter, r *http.Request) {
 
 		logging.Event("panel_account_deleted", map[string]any{
 			"account_id": req.AccountID,
+			"username":   target.Username,
 			"moderator":  account.Username,
 		})
 		writePanelJSON(w, http.StatusOK, map[string]bool{"success": true})
@@ -536,11 +609,21 @@ func HandlePanelRooms(w http.ResponseWriter, r *http.Request) {
 	writeRooms(w, true)
 }
 
+// canViewLogType reports whether the activity log shows the account a category.
+func canViewLogType(account database.PanelAccount, category string) bool {
+	return account.Role == "owner" || slices.Contains(account.Rights.LogTypes, category)
+}
+
 func HandlePanelMatches(w http.ResponseWriter, r *http.Request) {
-	if _, ok := requirePanelRight(w, r, panelRightViewLogs, "view logs"); !ok {
+	account, ok := requirePanelRight(w, r, panelRightViewLogs, "view logs")
+	if !ok {
 		return
 	}
 	if !allowMethod(w, r, http.MethodGet) {
+		return
+	}
+	if !canViewLogType(account, "match") {
+		writePanelJSON(w, http.StatusOK, []database.PanelMatchLog{})
 		return
 	}
 
@@ -606,14 +689,10 @@ func HandlePanelLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if account.Role != "owner" && len(account.Rights.LogTypes) > 0 {
-		allowed := map[string]bool{}
-		for _, t := range account.Rights.LogTypes {
-			allowed[t] = true
-		}
+	if account.Role != "owner" {
 		filtered := make([]database.PanelEventLog, 0, len(logs))
 		for _, log := range logs {
-			if allowed[log.Type] {
+			if canViewLogType(account, log.Type) {
 				filtered = append(filtered, log)
 			}
 		}
@@ -670,6 +749,18 @@ func HandlePanelProfileLinkStart(w http.ResponseWriter, r *http.Request) {
 		writePanelError(w, http.StatusConflict, "this online player has no payload features; the link code cannot be shown")
 		return
 	}
+
+	// Every code appears as a message in the game of the player, so nobody may
+	// send them without a limit.
+	now := time.Now()
+	accountKey := "account:" + strconv.Itoa(account.ID)
+	profileKey := "profile:" + strconv.FormatUint(uint64(profileID), 10)
+	if wait := max(linkStartLimiter.retryAfter(accountKey, now), linkStartLimiter.retryAfter(profileKey, now)); wait > 0 {
+		writeTooManyAttempts(w, wait)
+		return
+	}
+	linkStartLimiter.add(accountKey, now)
+	linkStartLimiter.add(profileKey, now)
 
 	code, err := newProfileLinkCode()
 	if err != nil {
@@ -763,12 +854,27 @@ func HandlePanelProfileLinkComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A code has six digits only, so it must not be possible to try many.
+	now := time.Now()
+	attemptKey := strconv.Itoa(account.ID)
+	if wait := linkCodeLimiter.retryAfter(attemptKey, now); wait > 0 {
+		writeTooManyAttempts(w, wait)
+		return
+	}
+
 	consumed, err := db.ConsumePanelProfileLinkCode(account.ID, profileID, hashProfileLinkCode(account.ID, profileID, code))
 	if err != nil {
 		writePanelError(w, http.StatusInternalServerError, "failed to verify link code")
 		return
 	}
 	if !consumed {
+		if linkCodeLimiter.add(attemptKey, now) {
+			logging.Event("panel_link_code_blocked", map[string]any{
+				"account":    account.Username,
+				"profile_id": profileID,
+				"ip_address": clientAddress(r),
+			})
+		}
 		writePanelError(w, http.StatusUnauthorized, "invalid or expired link code")
 		return
 	}
@@ -810,7 +916,11 @@ func HandlePanelProfileLinkComplete(w http.ResponseWriter, r *http.Request) {
 		linkedAccount = reloaded
 	}
 
-	syncLinkedConsoleOpenHostRight(linkedAccount)
+	linkCodeLimiter.clear(attemptKey)
+
+	if !linkedAccount.Rights.OpenHost {
+		applyOpenHostRight(linkedAccount, false)
+	}
 
 	logging.Event("profile_linked", map[string]any{
 		"profile_id": profileID,
@@ -1092,7 +1202,9 @@ func resolveOpenHostTarget(account database.PanelAccount, requested uint32) (uin
 	return 0, http.StatusBadRequest, "profile is not on this console"
 }
 
-func syncLinkedConsoleOpenHostRight(account database.PanelAccount) {
+// applyOpenHostRight gives the Open Host permission to every profile linked to
+// the account, or takes it away.
+func applyOpenHostRight(account database.PanelAccount, allowed bool) {
 	if account.ProfileID == 0 && len(account.LinkedProfiles) == 0 {
 		return
 	}
@@ -1109,22 +1221,20 @@ func syncLinkedConsoleOpenHostRight(account database.PanelAccount) {
 		}
 	}
 	if len(profileIDs) == 0 {
-		for _, profileID := range panelAccountProfileIDs(account) {
-			profileIDs = append(profileIDs, profileID)
-		}
+		profileIDs = append(profileIDs, panelAccountProfileIDs(account)...)
 	}
 
 	for _, profileID := range profileIDs {
-		if _, err := db.SetMiscRight(profileID, database.MiscRightOpenHost, account.Rights.OpenHost); err != nil {
+		if _, err := db.SetMiscRight(profileID, database.MiscRightOpenHost, allowed); err != nil {
 			logging.Error("API:OpenHost", "propagate OpenHost right failed for", profileID, "err:", err.Error())
 			continue
 		}
-		if !account.Rights.OpenHost {
-			gpcm.SetOpenHostMode(profileID, database.OpenHostModeDisabled, nil)
-			qr2.SetOpenHostMode(profileID, database.OpenHostModeDisabled, nil)
-		}
+		gpcm.SetOpenHostRight(profileID, allowed)
 	}
 }
+
+// openHostRevokedMessage explains a missing permission to the player.
+const openHostRevokedMessage = "Open Host was turned off for you by the server staff"
 
 func HandlePanelMyOpenHost(w http.ResponseWriter, r *http.Request) {
 	account, ok := requireLinkedAccount(w, r)
@@ -1153,6 +1263,8 @@ func HandlePanelMyOpenHost(w http.ResponseWriter, r *http.Request) {
 					list = nil
 					display = nil
 				}
+				rights, found, err := db.GetMiscRights(p.ProfileID)
+				allowed := account.Rights.OpenHost && (err != nil || !found || rights.OpenHost)
 				profiles = append(profiles, panelOpenHostProfile{
 					ProfileID:         p.ProfileID,
 					FriendCode:        p.FriendCode,
@@ -1163,7 +1275,7 @@ func HandlePanelMyOpenHost(w http.ResponseWriter, r *http.Request) {
 					List:              list,
 					ListDisplay:       display,
 					Online:            gpcm.IsLoggedIn(p.ProfileID),
-					RightLocked:       !account.Rights.OpenHost,
+					RightLocked:       !allowed,
 					ConsoleID:         summary.ID,
 					ConsoleName:       summary.DisplayName,
 					ConsoleType:       summary.ConsoleType,
@@ -1176,9 +1288,9 @@ func HandlePanelMyOpenHost(w http.ResponseWriter, r *http.Request) {
 			"profiles": profiles,
 			"consoles": summaries,
 			"modes": []map[string]string{
-				{"value": database.OpenHostModeDisabled, "label": "Disabled", "description": "Default. Strangers cannot auto-friend you. Only mutual friend-code adds become authorized; classic Wii FC behavior."},
-				{"value": database.OpenHostModeWhitelist, "label": "Whitelist", "description": "Auto-friend ONLY the players you list. Anyone else still needs a mutual friend-code add."},
-				{"value": database.OpenHostModeBlacklist, "label": "Blacklist", "description": "Auto-friend everyone EXCEPT the players you list. The listed players are blocked from your hosted matches even if they have your FC."},
+				{"value": database.OpenHostModeDisabled, "label": "Off", "description": "Only friends can join you: both players must have added each other's friend code, as on Nintendo's servers."},
+				{"value": database.OpenHostModeWhitelist, "label": "Only my list", "description": "The players on your list can join with your friend code. Anyone else must be your friend first."},
+				{"value": database.OpenHostModeBlacklist, "label": "Everyone", "description": "Anyone with your friend code can join. The players on your block list are kept out, even if they are your friends."},
 			},
 		})
 
@@ -1188,7 +1300,7 @@ func HandlePanelMyOpenHost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !account.Rights.OpenHost {
-			writePanelError(w, http.StatusForbidden, "open host right revoked by owner")
+			writePanelError(w, http.StatusForbidden, openHostRevokedMessage)
 			return
 		}
 
@@ -1242,8 +1354,8 @@ func HandlePanelMyOpenHost(w http.ResponseWriter, r *http.Request) {
 			display = append(display, canonicalOpenHostIdentifierDisplay(resolved, ident))
 		}
 		list, listDisplay := dedupeOpenHostEntries(merged, display)
-		if len(list) > 200 {
-			writePanelError(w, http.StatusBadRequest, "list may not contain more than 200 entries")
+		if len(list) > openHostListLimit {
+			writePanelError(w, http.StatusBadRequest, fmt.Sprintf("list may not contain more than %d entries", openHostListLimit))
 			return
 		}
 		for _, pid := range list {
@@ -1253,14 +1365,9 @@ func HandlePanelMyOpenHost(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		if _, err := db.SetMiscRight(profileID, database.MiscRightOpenHost, true); err != nil {
-			logging.Error("API:OpenHost", "failed to sync OpenHost right for", profileID, "err:", err.Error())
-			writePanelError(w, http.StatusInternalServerError, "failed to sync open host right")
-			return
-		}
 		if err := db.SetUserOpenHostModeWithDisplay(profileID, mode, list, listDisplay); err != nil {
 			if errors.Is(err, database.ErrOpenHostRightRevoked) {
-				writePanelError(w, http.StatusForbidden, "open host has been disabled for this profile by a moderator")
+				writePanelError(w, http.StatusForbidden, openHostRevokedMessage)
 				return
 			}
 			logging.Error("API:OpenHost", "SetUserOpenHostMode failed for", profileID, "mode", mode, "list_len", len(list), "err:", err.Error())
@@ -1313,7 +1420,7 @@ var panelMiscRightCatalog = []panelMiscRightDescriptor{
 	{
 		Key:         string(database.MiscRightOpenHost),
 		Label:       "Open Host",
-		Description: "Lets the profile use Open Host (auto-friend strangers so they can join hosted matches without manual approval). Disabling this forces the profile's Open Host mode to 'disabled' and prevents the user from re-enabling it.",
+		Description: "Lets the player open their matches to people who only have their friend code. Turning it off also switches the player's Open Host mode off.",
 		Default:     true,
 	},
 }
@@ -1390,9 +1497,8 @@ func HandlePanelMiscRights(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Side effects per right.
-		if key == database.MiscRightOpenHost && !req.Value {
-			gpcm.SetOpenHostMode(profileID, database.OpenHostModeDisabled, nil)
-			qr2.SetOpenHostMode(profileID, database.OpenHostModeDisabled, nil)
+		if key == database.MiscRightOpenHost {
+			gpcm.SetOpenHostRight(profileID, req.Value)
 		}
 
 		logging.Event("profile_misc_right_changed", map[string]any{
@@ -1425,25 +1531,6 @@ func parseUint32Query(s string) uint32 {
 		return 0
 	}
 	return uint32(v)
-}
-
-func dedupeProfileIDs(in []uint32) []uint32 {
-	if len(in) == 0 {
-		return []uint32{}
-	}
-	seen := make(map[uint32]struct{}, len(in))
-	out := make([]uint32, 0, len(in))
-	for _, v := range in {
-		if v == 0 {
-			continue
-		}
-		if _, ok := seen[v]; ok {
-			continue
-		}
-		seen[v] = struct{}{}
-		out = append(out, v)
-	}
-	return out
 }
 
 func dedupeOpenHostEntries(ids []uint32, displays []string) ([]uint32, []string) {
@@ -1576,20 +1663,24 @@ func HandlePanelMyRoomKick(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.BlacklistOpenHost {
 		if room.MatchType != "private" {
-			writePanelError(w, http.StatusBadRequest, "open host blacklist can only be changed from a private room kick")
+			writePanelError(w, http.StatusBadRequest, "Open Host can only be changed from a private room kick")
 			return
 		}
 		if !account.Rights.OpenHost {
-			writePanelError(w, http.StatusForbidden, "open host right revoked by owner")
+			writePanelError(w, http.StatusForbidden, openHostRevokedMessage)
 			return
 		}
-		if err := blacklistOpenHostKickTarget(ownerProfileID, targetProfileID, player.FriendCode, account.Username); err != nil {
+		if err := blockOpenHostKickTarget(ownerProfileID, targetProfileID, player.FriendCode, account.Username); err != nil {
 			if errors.Is(err, database.ErrOpenHostRightRevoked) {
-				writePanelError(w, http.StatusForbidden, "open host has been disabled for this profile by a moderator")
+				writePanelError(w, http.StatusForbidden, openHostRevokedMessage)
 				return
 			}
-			logging.Error("API:OpenHost", "failed to blacklist kicked player", targetProfileID, "for", ownerProfileID, "err:", err.Error())
-			writePanelError(w, http.StatusInternalServerError, "failed to update open host blacklist")
+			if errors.Is(err, errOpenHostListFull) {
+				writePanelError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			logging.Error("API:OpenHost", "failed to block kicked player", targetProfileID, "for", ownerProfileID, "err:", err.Error())
+			writePanelError(w, http.StatusInternalServerError, "failed to update the Open Host list")
 			return
 		}
 	}
@@ -1614,33 +1705,69 @@ func HandlePanelMyRoomKick(w http.ResponseWriter, r *http.Request) {
 	writePanelJSON(w, http.StatusOK, map[string]bool{"success": true, "open_host_block": req.BlacklistOpenHost})
 }
 
-func blacklistOpenHostKickTarget(ownerProfileID uint32, targetProfileID uint32, targetFriendCode string, account string) error {
+// openHostListLimit is the longest Open Host list a profile can have.
+const openHostListLimit = 200
+
+var errOpenHostListFull = errors.New("your Open Host block list is full: remove a player from it first")
+
+// keepOutOfOpenHost returns the Open Host list that keeps a player out, and
+// whether it differs from the current one. The mode always stays as it is:
+// switching to the block list would let everyone else in.
+func keepOutOfOpenHost(mode string, list []uint32, display []string, profileID uint32, label string) ([]uint32, []string, bool) {
+	index := slices.Index(list, profileID)
+	switch mode {
+	case database.OpenHostModeBlacklist:
+		if index >= 0 {
+			return list, display, false
+		}
+		list, display = dedupeOpenHostEntries(list, display)
+		return append(list, profileID), append(display, label), true
+
+	case database.OpenHostModeWhitelist:
+		if index < 0 {
+			return list, display, false
+		}
+		list, display = dedupeOpenHostEntries(list, display)
+		index = slices.Index(list, profileID)
+		return slices.Delete(list, index, index+1), slices.Delete(display, index, index+1), true
+
+	default:
+		return list, display, false
+	}
+}
+
+// blockOpenHostKickTarget keeps a kicked player from coming back through the
+// room owner's Open Host.
+func blockOpenHostKickTarget(ownerProfileID uint32, targetProfileID uint32, targetFriendCode string, account string) error {
 	mode, list, display, _, found, err := db.GetUserOpenHostModeWithDisplay(ownerProfileID)
 	if err != nil {
 		return err
 	}
-	if !found || mode != database.OpenHostModeBlacklist {
-		list = []uint32{}
-		display = []string{}
+	if !found {
+		return nil
 	}
 
 	label := targetFriendCode
 	if strings.TrimSpace(label) == "" {
 		label = openHostPIDDisplay(targetProfileID)
 	}
-	list = append(list, targetProfileID)
-	display = append(display, canonicalOpenHostIdentifierDisplay(targetProfileID, label))
-	list, display = dedupeOpenHostEntries(list, display)
+	list, display, changed := keepOutOfOpenHost(mode, list, display, targetProfileID, canonicalOpenHostIdentifierDisplay(targetProfileID, label))
+	if !changed {
+		return nil
+	}
+	if len(list) > openHostListLimit {
+		return errOpenHostListFull
+	}
 
-	if err := db.SetUserOpenHostModeWithDisplay(ownerProfileID, database.OpenHostModeBlacklist, list, display); err != nil {
+	if err := db.SetUserOpenHostModeWithDisplay(ownerProfileID, mode, list, display); err != nil {
 		return err
 	}
-	gpcm.SetOpenHostMode(ownerProfileID, database.OpenHostModeBlacklist, list)
-	qr2.SetOpenHostMode(ownerProfileID, database.OpenHostModeBlacklist, list)
+	gpcm.SetOpenHostMode(ownerProfileID, mode, list)
+	qr2.SetOpenHostMode(ownerProfileID, mode, list)
 
 	logging.Event("profile_open_host_changed", map[string]any{
 		"profile_id":      ownerProfileID,
-		"mode":            database.OpenHostModeBlacklist,
+		"mode":            mode,
 		"list_count":      len(list),
 		"blocked_profile": targetProfileID,
 		"account":         account,
@@ -1884,11 +2011,11 @@ func HandlePanelBan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	gpcm.KickPlayerCustomMessage(profileID, req.Reason, gpcm.WWFCMsgProfileRestrictedCustom)
+	gpcm.KickPlayerCustomMessage(profileID, req.Reason, gpcm.WWFCMsgProfileBannedCustom)
 
 	logging.Event("profile_banned", map[string]any{
 		"profile_id":     profileID,
-		"tos_violation":  true,
+		"full_ban":       true,
 		"length_minutes": minutes,
 		"permanent":      permanent,
 		"reason":         req.Reason,
@@ -2302,19 +2429,6 @@ func requireLinkedPlayerAccount(w http.ResponseWriter, r *http.Request) (databas
 	return account, account.ProfileID, true
 }
 
-func requireModeratorAccount(w http.ResponseWriter, r *http.Request) (database.PanelAccount, bool) {
-	account, ok := requirePanelAccount(w, r)
-	if !ok {
-		return database.PanelAccount{}, false
-	}
-	if account.Role == "player" {
-		writePanelError(w, http.StatusForbidden, "moderator account required")
-		return database.PanelAccount{}, false
-	}
-
-	return account, true
-}
-
 func requirePanelRight(w http.ResponseWriter, r *http.Request, right string, label string) (database.PanelAccount, bool) {
 	account, ok := requirePanelAccount(w, r)
 	if !ok {
@@ -2396,7 +2510,50 @@ func panelAccountProfileIDs(account database.PanelAccount) []uint32 {
 	return out
 }
 
-func startPanelSession(w http.ResponseWriter, account database.PanelAccount) bool {
+// createPanelAccount checks the credentials and stores a new account. The
+// creator is empty when visitors create their own account.
+func createPanelAccount(w http.ResponseWriter, req panelCredentialsRequest, role string, creator string) (database.PanelAccount, bool) {
+	username := strings.TrimSpace(req.Username)
+	if problem := newAccountProblem(username, req.Password); problem != "" {
+		writePanelError(w, http.StatusBadRequest, problem)
+		return database.PanelAccount{}, false
+	}
+
+	_, _, exists, err := db.GetPanelAccountByUsername(username)
+	if err != nil {
+		writePanelError(w, http.StatusInternalServerError, "failed to read account")
+		return database.PanelAccount{}, false
+	}
+	if exists {
+		writePanelError(w, http.StatusConflict, "this username is already taken")
+		return database.PanelAccount{}, false
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	if err != nil {
+		writePanelError(w, http.StatusInternalServerError, "failed to hash password")
+		return database.PanelAccount{}, false
+	}
+
+	account, err := db.CreatePanelAccount(username, hash, role)
+	if err != nil {
+		logging.Error("API", "Failed to create a panel account:", err)
+		writePanelError(w, http.StatusConflict, "failed to create the account")
+		return database.PanelAccount{}, false
+	}
+
+	if creator == "" {
+		creator = account.Username
+	}
+	logging.Event("panel_account_created", map[string]any{
+		"username":  account.Username,
+		"role":      role,
+		"moderator": creator,
+	})
+	return account, true
+}
+
+func startPanelSession(w http.ResponseWriter, r *http.Request, account database.PanelAccount) bool {
 	token, err := newSessionToken()
 	if err != nil {
 		writePanelError(w, http.StatusInternalServerError, "failed to create session")
@@ -2416,6 +2573,7 @@ func startPanelSession(w http.ResponseWriter, account database.PanelAccount) boo
 		Expires:  expiresAt,
 		MaxAge:   int(panelSessionTTL.Seconds()),
 		HttpOnly: true,
+		Secure:   requestIsHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 
@@ -2465,10 +2623,6 @@ func readCredentials(w http.ResponseWriter, r *http.Request) (panelCredentialsRe
 		writePanelError(w, http.StatusBadRequest, "username too long")
 		return req, false
 	}
-	if len(req.Password) < 8 {
-		writePanelError(w, http.StatusBadRequest, "password must be at least 8 characters")
-		return req, false
-	}
 
 	return req, true
 }
@@ -2506,36 +2660,16 @@ func onlineNameForProfile(profileID uint32) string {
 }
 
 func panelBanExpiry(w http.ResponseWriter, req panelBanRequest) (*time.Time, uint64, bool, bool) {
-	minutes := uint64(0)
-	permanent := false
-
-	switch strings.TrimSpace(strings.ToLower(req.Duration)) {
-	case "":
-		minutes = req.Days*24*60 + req.Hours*60 + req.Minutes
-	case "3m":
-		minutes = 3
-	case "1h":
-		minutes = 60
-	case "1d":
-		minutes = 24 * 60
-	case "3d":
-		minutes = 3 * 24 * 60
-	case "1w":
-		minutes = 7 * 24 * 60
-	case "4w":
-		minutes = 4 * 7 * 24 * 60
-	case "6mo":
-		minutes = 180 * 24 * 60
-	case "permanent":
-		permanent = true
-	default:
-		writePanelError(w, http.StatusBadRequest, "invalid duration")
-		return nil, 0, false, false
+	if strings.TrimSpace(req.Duration) != "" {
+		expiresAt, minutes, ok := gpcm.BanExpiry(req.Duration, time.Now())
+		if !ok {
+			writePanelError(w, http.StatusBadRequest, "invalid duration")
+			return nil, 0, false, false
+		}
+		return expiresAt, minutes, expiresAt == nil, true
 	}
 
-	if permanent {
-		return nil, 0, true, true
-	}
+	minutes := banLengthMinutes(req.Days, req.Hours, req.Minutes)
 	if minutes == 0 {
 		writePanelError(w, http.StatusBadRequest, "duration required")
 		return nil, 0, false, false
@@ -2570,6 +2704,7 @@ func writeBans(w http.ResponseWriter, includePrivate bool) {
 		for i := range bans {
 			bans[i].ProfileID = 0
 			bans[i].TOS = false
+			bans[i].InGameName = publicPlayerName(bans[i].InGameName)
 		}
 	}
 

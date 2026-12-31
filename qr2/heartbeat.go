@@ -12,6 +12,12 @@ import (
 )
 
 func heartbeat(moduleName string, conn net.PacketConn, addr net.UDPAddr, buffer []byte) {
+	if len(buffer) < 5 {
+		logging.Error(moduleName, "Heartbeat is too short")
+		logging.ReportMalformedPacket("QR2", addr.String(), "heartbeat is too short")
+		return
+	}
+
 	sessionId := binary.BigEndian.Uint32(buffer[1:5])
 	values := strings.Split(string(buffer[5:]), "\u0000")
 
@@ -71,24 +77,25 @@ func heartbeat(moduleName string, conn net.PacketConn, addr net.UDPAddr, buffer 
 	if ok && statechanged == "2" {
 		logging.Notice(moduleName, "Client session shutdown")
 		mutex.Lock()
-		removeSession(lookupAddr)
+		removeSession(lookupAddr, "The game closed it")
 		mutex.Unlock()
 		return
 	}
 
 	if ratingError := checkValidRating(moduleName, payload); ratingError != "ok" {
 		mutex.Lock()
-		session, sessionExists := sessions[lookupAddr]
-		if sessionExists && session.login != nil {
-			profileId := session.login.ProfileID
-
-			mutex.Unlock()
-			gpErrorCallback(profileId, ratingError)
-			return
-		} else {
-			// Else don't return and move on, so we can return an error once logged in
-			mutex.Unlock()
+		profileId := uint32(0)
+		if session, sessionExists := sessions[lookupAddr]; sessionExists && session.login != nil {
+			profileId = session.login.ProfileID
 		}
+		mutex.Unlock()
+
+		if profileId != 0 {
+			reportGPError(profileId, ratingError)
+			reportSecurityEvent("invalid_elo_detected", profileId, addr.String(), describeRating(payload))
+			return
+		}
+		// Else don't return and move on, so we can return an error once logged in
 	}
 
 	session, ok := setSessionData(moduleName, &addr, sessionId, payload)
@@ -103,8 +110,11 @@ func heartbeat(moduleName string, conn net.PacketConn, addr net.UDPAddr, buffer 
 		mutex.Lock()
 		sessionPtr, sessionExists := sessions[lookupAddr]
 		if !sessionExists {
+			mutex.Unlock()
 			logging.Error(moduleName, "Session not found")
-		} else if sessionPtr.login == nil {
+			return
+		}
+		if sessionPtr.login == nil {
 			profileId := unknowns[0]
 			logging.Info(moduleName, "Attempting to use unknown as profile ID", aurora.Cyan(profileId))
 			sessionPtr.setProfileID(moduleName, profileId, "")
@@ -117,12 +127,17 @@ func heartbeat(moduleName string, conn net.PacketConn, addr net.UDPAddr, buffer 
 		sendChallenge(conn, addr, session, lookupAddr)
 	}
 
-	if login := session.login; !session.ExploitReceived && login != nil && session.login.NeedsExploit {
+	mutex.Lock()
+	needsExploit := false
+	if login := session.login; !session.ExploitReceived && login != nil && login.NeedsExploit {
 		// The version of DWC in Mario Kart DS doesn't check matching status
-		if (!noIP && statechanged == "1") || login.GameCode == "AMCE" || login.GameCode == "AMCP" || login.GameCode == "AMCJ" {
-			logging.Notice(moduleName, "Sending SBCM exploit to DNS patcher client")
-			sendClientExploit(moduleName, session)
-		}
+		needsExploit = (!noIP && statechanged == "1") || login.GameCode == "AMCE" || login.GameCode == "AMCP" || login.GameCode == "AMCJ"
+	}
+	mutex.Unlock()
+
+	if needsExploit {
+		logging.Notice(moduleName, "Sending SBCM exploit to DNS patcher client")
+		sendClientExploit(moduleName, session)
 	}
 
 	mutex.Lock()
@@ -159,6 +174,14 @@ func checkValidRating(moduleName string, payload map[string]string) string {
 		}
 	}
 	return "ok"
+}
+
+// describeRating returns the rating a player reported, for the activity log.
+func describeRating(payload map[string]string) string {
+	if _, isBattle := isPublicMatchRegion(payload["rk"]); isBattle {
+		return "BR " + payload["eb"] + " is outside 1-9999"
+	}
+	return "VR " + payload["ev"] + " is outside 1-9999"
 }
 
 func isPublicMatchRegion(rk string) (bool, bool) {

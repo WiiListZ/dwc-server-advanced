@@ -45,6 +45,13 @@ keyPathDS: nas-key.pem
 
 # Client policy.
 allowDefaultDolphinKeys: true
+# Players without a device ID are harder to keep out after a ban.
+allowConnectWithoutDeviceID: false
+# Whether a profile can be used on more than one console:
+#   strict: only on the consoles it was already used on.
+#   SameIPAddress: also on a new one, from the IP address of its last login.
+#   always: from anywhere. Also used when this line is missing.
+allowMultipleDeviceIDs: SameIPAddress
 allowNoSSLCheatClients: false
 requirePayloadFeatures: false # When true, Wii clients must authenticate with the payload at login.
 
@@ -93,9 +100,13 @@ logLevel: 4
 #   StdOutAndFile: Messages are written to both standard output and a file.
 logOutput: StdOutAndFile
 
-# Used for API authentication. Share only with trusted administrators.
+# Used for API authentication. Share only with trusted administrators. Choose
+# your own: the API refuses every request while this example value is set.
 apiSecret: change-me-to-a-long-random-secret
 
+# logToDatabase stores security alerts, network events, logins and matches for
+# the Activity page of the panel. The webhooks post events to Discord; the panel
+# lists every event type in Server > Events.
 eventReporting:
   logToDatabase: true
   discord:
@@ -114,6 +125,15 @@ eventReporting:
           - device_authenticated
           - reported_bad_packet
           - reported_stall
+          - invalid_elo_detected
+          - invalid_player_data
+          - mkw_invalid_ghost_upload
+          - exploit_blocked
+          - name_filter_ban
+          - profile_login_rejected
+          - profile_spoof_blocked
+          - panel_login_blocked
+          - api_secret_rejected
           - gpcm_returned_error
           - group_created
           - group_deleted
@@ -122,6 +142,7 @@ eventReporting:
           - group_host_changed
           - natneg_succeeded
           - natneg_failed
+          - player_connection_timeout
           - profile_kicked
           - profile_banned
           - profile_unbanned

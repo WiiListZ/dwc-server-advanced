@@ -23,7 +23,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -98,12 +97,16 @@ type RPCPacket struct {
 	Data    []byte
 }
 
-func connectAndLogEvent(eventType string) {
-	var db database.Connection
-	defer db.Close()
-	defer logging.EventSynced(eventType, map[string]any{})
-	db = database.Start(config)
-	db.RegisterEvents(config, []string{eventType})
+// startEventLog updates the tables, before any server uses them, and stores
+// every event of the activity log in the database.
+func startEventLog() {
+	eventDB := database.Start(config)
+	eventDB.UpdateTables()
+	if err := eventDB.UpdatePanelTables(); err != nil {
+		logging.Error("BACKEND", "Failed to update the database tables:", err)
+		panic(err)
+	}
+	eventDB.RecordEvents()
 }
 
 // backendMain starts all the servers and creates an RPC server to communicate with the frontend
@@ -144,6 +147,8 @@ func backendMain(noSignal, noReload bool) {
 	common.ShouldNotError(err)
 
 	wg := &sync.WaitGroup{}
+	startEventLog()
+
 	actions := []func(bool){nas.StartServer, gpcm.StartServer, qr2.StartServer, gpsp.StartServer, serverbrowser.StartServer, race.StartServer, sake.StartServer, natneg.StartServer, api.StartServer, gamestats.StartServer}
 	wg.Add(len(actions))
 	for _, action := range actions {
@@ -156,14 +161,14 @@ func backendMain(noSignal, noReload bool) {
 	// Wait for all servers to start
 	wg.Wait()
 
-	// Log via event that the backend has started
-	go connectAndLogEvent("backend_started")
+	logging.Event("backend_started", map[string]any{"version": common.Version})
 
 	go func() {
 		for {
 			conn, err := l.Accept()
 			if err != nil {
 				logging.Error("BACKEND", "Failed to accept connection on", aurora.BrightCyan(address), ":", err)
+				time.Sleep(acceptRetryDelay)
 				continue
 			}
 
@@ -209,6 +214,8 @@ func loadUuidFile() string {
 
 // RPCPacket.NewConnection is called by the frontend to notify the backend of a new connection
 func (r *RPCPacket) NewConnection(args RPCPacket, _ *struct{}) error {
+	defer logging.RecoverPacket(args.Server, args.Address)
+
 	switch args.Server {
 	case "serverbrowser":
 		serverbrowser.NewConnection(args.Index, args.Address)
@@ -225,6 +232,8 @@ func (r *RPCPacket) NewConnection(args RPCPacket, _ *struct{}) error {
 
 // RPCPacket.HandlePacket is called by the frontend to forward a packet to the backend
 func (r *RPCPacket) HandlePacket(args RPCPacket, _ *struct{}) error {
+	defer logging.RecoverPacket(args.Server, args.Address)
+
 	switch args.Server {
 	case "serverbrowser":
 		serverbrowser.HandlePacket(args.Index, args.Data, args.Address)
@@ -239,8 +248,10 @@ func (r *RPCPacket) HandlePacket(args RPCPacket, _ *struct{}) error {
 	return nil
 }
 
-// RPCPacket.closeConnection is called by the frontend to notify the backend of a closed connection
+// RPCPacket.CloseConnection is called by the frontend to notify the backend of a closed connection
 func (r *RPCPacket) CloseConnection(args RPCPacket, _ *struct{}) error {
+	defer logging.RecoverPacket(args.Server, args.Address)
+
 	switch args.Server {
 	case "serverbrowser":
 		serverbrowser.CloseConnection(args.Index)
@@ -257,6 +268,8 @@ func (r *RPCPacket) CloseConnection(args RPCPacket, _ *struct{}) error {
 
 // RPCPacket.Shutdown is called by the frontend to shutdown the backend
 func (r *RPCPacket) Shutdown(stateUuid string, _ *struct{}) error {
+	logging.EventSynced("backend_stopped", map[string]any{"version": common.Version})
+
 	if stateUuid == "" {
 		os.Exit(0)
 		return nil
@@ -289,8 +302,6 @@ func (r *RPCPacket) Shutdown(stateUuid string, _ *struct{}) error {
 		panic(err)
 	}
 
-	connectAndLogEvent("backend_stopped")
-
 	os.Exit(0)
 	return nil
 }
@@ -318,10 +329,89 @@ var (
 	backendReady = make(chan struct{})
 	frontendUuid string
 
-	connections = map[string]map[uint64]*net.Conn{}
+	// Separate from rpcMutex: the backend sends packets while the frontend
+	// holds rpcMutex and waits for the backend to finish.
+	connectionsMutex sync.Mutex
+	connections      = map[string]map[uint64]net.Conn{}
 
 	integrated = false
+
+	// currentBackend is the backend process started by this frontend, if any.
+	currentBackend atomic.Pointer[backendProcess]
 )
+
+const (
+	// acceptRetryDelay avoids a busy loop while the system is out of sockets.
+	acceptRetryDelay = 100 * time.Millisecond
+
+	// clientWriteTimeout is how long a client may take to accept a packet
+	// before its connection is considered dead.
+	clientWriteTimeout = 10 * time.Second
+
+	backendRestartDelay = 10 * time.Second
+)
+
+type backendProcess struct {
+	cmd *exec.Cmd
+	// ready is set once the backend accepts connections.
+	ready atomic.Bool
+	// stopping is set when the backend was asked to exit.
+	stopping atomic.Bool
+}
+
+// expectBackendExit marks the coming exit of the backend as intended.
+func expectBackendExit() {
+	if process := currentBackend.Load(); process != nil {
+		process.stopping.Store(true)
+	}
+}
+
+// isBackendGone reports whether an RPC error only says that the backend exited
+// before it could reply, which is what a shutdown request makes it do.
+func isBackendGone(err error) bool {
+	if errors.Is(err, rpc.ErrShutdown) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr *net.OpError
+	return errors.As(err, &netErr)
+}
+
+func addConnection(server string, index uint64, conn net.Conn) {
+	connectionsMutex.Lock()
+	defer connectionsMutex.Unlock()
+	if connections[server] == nil {
+		connections[server] = map[uint64]net.Conn{}
+	}
+	connections[server][index] = conn
+}
+
+func getConnection(server string, index uint64) net.Conn {
+	connectionsMutex.Lock()
+	defer connectionsMutex.Unlock()
+	return connections[server][index]
+}
+
+// removeConnection reports whether conn was still registered.
+func removeConnection(server string, index uint64, conn net.Conn) bool {
+	connectionsMutex.Lock()
+	defer connectionsMutex.Unlock()
+	if connections[server][index] != conn {
+		return false
+	}
+	delete(connections[server], index)
+	return true
+}
+
+func closeAllConnections() {
+	connectionsMutex.Lock()
+	defer connectionsMutex.Unlock()
+	for _, server := range connections {
+		for index, conn := range server {
+			_ = conn.Close()
+			delete(server, index)
+		}
+	}
+}
 
 // frontendMain starts the backend process and communicates with it using RPC
 func frontendMain(noSignal, noBackend bool) {
@@ -361,7 +451,6 @@ func frontendMain(noSignal, noBackend bool) {
 	}
 
 	for _, server := range servers {
-		connections[server.rpcName] = map[uint64]*net.Conn{}
 		go frontendListen(server)
 	}
 
@@ -374,8 +463,13 @@ func frontendMain(noSignal, noBackend bool) {
 
 	// If we're waiting for the backend to connect, then don't try to lock the
 	// mutex because it's never going to unlock
+	expectBackendExit()
 	if rpcWaiting.Load() {
 		logging.Notice("FRONTEND", "Backend rpcClient is not connected")
+		// Nobody can ask this backend to stop anymore, don't leave it behind.
+		if process := currentBackend.Load(); process != nil {
+			_ = process.cmd.Process.Kill()
+		}
 		return
 	}
 
@@ -388,8 +482,10 @@ func frontendMain(noSignal, noBackend bool) {
 	rpcMutex.Unlock()
 
 	logging.Notice("FRONTEND", "Sending RPCPacket.Shutdown")
-	common.ShouldNotError(rpcClient.Call("RPCPacket.Shutdown", "", nil))
-	common.ShouldNotError(rpcClient.Close())
+	if err := rpcClient.Call("RPCPacket.Shutdown", "", nil); err != nil && !isBackendGone(err) {
+		logging.Error("FRONTEND", "Failed to shut down backend:", err)
+	}
+	_ = rpcClient.Close()
 }
 
 // startFrontendServer starts the frontend RPC server.
@@ -410,6 +506,7 @@ func startFrontendServer() {
 			conn, err := l.Accept()
 			if err != nil {
 				logging.Error("FRONTEND", "Failed to accept connection on", aurora.BrightCyan(address))
+				time.Sleep(acceptRetryDelay)
 				continue
 			}
 
@@ -449,8 +546,34 @@ func startBackendProcess(reload bool, wait bool) {
 		panic(err)
 	}
 
+	process := &backendProcess{cmd: cmd}
+	currentBackend.Store(process)
+	go watchBackendProcess(process)
+
 	if wait {
 		waitForBackend()
+	}
+}
+
+// watchBackendProcess reacts to a backend that exits on its own.
+func watchBackendProcess(process *backendProcess) {
+	err := process.cmd.Wait()
+	if process.stopping.Load() {
+		return
+	}
+
+	if process.ready.Load() {
+		// Every session is lost with the backend. Exit so that the service
+		// manager or the operator starts the server from a clean state.
+		logging.Error("FRONTEND", "The backend stopped unexpectedly:", err)
+		os.Exit(1)
+	}
+
+	// Most often the database is not reachable yet, see the output above.
+	logging.Error("FRONTEND", "The backend could not start:", err, "- trying again in", backendRestartDelay)
+	time.Sleep(backendRestartDelay)
+	if !process.stopping.Load() {
+		startBackendProcess(false, false)
 	}
 }
 
@@ -495,6 +618,7 @@ func frontendListen(server serverInfo) {
 		conn, err := l.Accept()
 		if err != nil {
 			logging.Error("FRONTEND", "Failed to accept connection on", aurora.BrightCyan(address))
+			time.Sleep(acceptRetryDelay)
 			continue
 		}
 
@@ -519,8 +643,7 @@ func handleConnection(server serverInfo, conn net.Conn, index uint64) {
 
 	rpcMutex.Lock()
 	rpcBusyCount.Add(1)
-	pConn := &conn
-	connections[server.rpcName][index] = pConn
+	addConnection(server.rpcName, index, conn)
 	rpcMutex.Unlock()
 
 	err := rpcClient.Call("RPCPacket.NewConnection", RPCPacket{Server: server.rpcName, Index: index, Address: conn.RemoteAddr().String(), Data: []byte{}}, nil)
@@ -529,15 +652,14 @@ func handleConnection(server serverInfo, conn net.Conn, index uint64) {
 
 	if err != nil {
 		logging.Error("FRONTEND", "Failed to forward new connection to backend:", err)
-
-		rpcMutex.Lock()
-		delete(connections[server.rpcName], index)
-		rpcMutex.Unlock()
+		removeConnection(server.rpcName, index, conn)
 		return
 	}
 
+	// The RPC call returns once the packet is handled, so the buffer is free
+	// again for the next read.
+	buffer := make([]byte, 1024)
 	for {
-		buffer := make([]byte, 1024)
 		n, err := conn.Read(buffer)
 		if err != nil {
 			break
@@ -566,13 +688,12 @@ func handleConnection(server serverInfo, conn net.Conn, index uint64) {
 	}
 
 	rpcMutex.Lock()
-	if connections[server.rpcName][index] != pConn {
+	if !removeConnection(server.rpcName, index, conn) {
 		rpcMutex.Unlock()
 		return
 	}
 
 	rpcBusyCount.Add(1)
-	delete(connections[server.rpcName], index)
 	rpcMutex.Unlock()
 
 	err = rpcClient.Call("RPCPacket.CloseConnection", RPCPacket{Server: server.rpcName, Index: index, Address: conn.RemoteAddr().String(), Data: []byte{}}, nil)
@@ -594,52 +715,46 @@ var (
 
 // RPCFrontendPacket.SendPacket is called by the backend to send a packet to a connection
 func (r *RPCFrontendPacket) SendPacket(args RPCFrontendPacket, _ *struct{}) error {
-	rpcMutex.Lock()
-	defer rpcMutex.Unlock()
-
-	conn := connections[args.Server][args.Index]
+	conn := getConnection(args.Server, args.Index)
 	if conn == nil {
 		return ErrBadIndex
 	}
 
-	_, err := (*conn).Write(args.Data)
-
+	// A client that stopped reading must not block the backend.
+	if err := conn.SetWriteDeadline(time.Now().Add(clientWriteTimeout)); err != nil {
+		return err
+	}
+	_, err := conn.Write(args.Data)
 	return err
 }
 
 // RPCFrontendPacket.CloseConnection is called by the backend to close a connection
 func (r *RPCFrontendPacket) CloseConnection(args RPCFrontendPacket, _ *struct{}) error {
-	rpcMutex.Lock()
-	defer rpcMutex.Unlock()
-
-	conn := connections[args.Server][args.Index]
+	conn := getConnection(args.Server, args.Index)
 	if conn == nil {
 		return ErrBadIndex
 	}
 
-	return (*conn).Close()
+	return conn.Close()
 }
 
-// RPCFrontendPacket.ReloadBackend is called by an external program to reload the backend
-// ConsoleLines returns the console output of the whole server for the panel.
+// RPCFrontendPacket.ConsoleLines returns the console output of the whole server for the panel.
 func (r *RPCFrontendPacket) ConsoleLines(since uint64, reply *logging.ConsoleSnapshot) error {
 	*reply = logging.ConsoleSince(since, 2000)
 	return nil
 }
 
+// RPCFrontendPacket.ReloadBackend is called by an external program to reload the backend
 func (r *RPCFrontendPacket) ReloadBackend(_ struct{}, _ *struct{}) error {
 	var stateUid string
 	common.ShouldNotError(r.ShutdownBackend(struct{}{}, &stateUid))
 
 	err := rpcClient.Call("RPCPacket.Shutdown", stateUid, nil)
-	if err != nil && !strings.Contains(err.Error(), "An existing connection was forcibly closed by the remote host.") {
+	if err != nil && !isBackendGone(err) {
 		logging.Error("FRONTEND", "Failed to reload backend:", err)
 	}
 
-	err = rpcClient.Close()
-	if err != nil {
-		logging.Error("FRONTEND", "Failed to close RPC client:", err)
-	}
+	_ = rpcClient.Close()
 
 	// Unlocks the mutex locked by ShutdownBackend
 	startBackendProcess(true, true)
@@ -655,6 +770,7 @@ func (r *RPCFrontendPacket) ShutdownBackend(_ struct{}, uuid *string) error {
 	rpcMutex.Lock()
 
 	rpcBusyCount.Wait()
+	expectBackendExit()
 
 	if !integrated {
 		go waitForBackend()
@@ -677,28 +793,24 @@ func (r *RPCFrontendPacket) VerifyState(uuid string, reload *bool) error {
 		return ErrorBusy
 	}
 
-	if uuid != frontendUuid {
+	if uuid == "" || uuid != frontendUuid {
 		logging.Notice("FRONTEND", "VerifyState: Resetting all connections")
 
-		// Close all connections
-		for _, server := range connections {
-			for index, conn := range server {
-				_ = (*conn).Close()
-				delete(server, index)
-			}
-		}
+		closeAllConnections()
 
 		*reload = false
 		return nil
 	}
 
-	*reload = uuid != ""
-
+	*reload = true
 	return nil
 }
 
 // RPCFrontendPacket.Ready is called by the backend to indicate it is ready to accept connections
 func (r *RPCFrontendPacket) Ready(_ struct{}, _ *struct{}) error {
+	if process := currentBackend.Load(); process != nil {
+		process.ready.Store(true)
+	}
 	close(backendReady)
 
 	return nil

@@ -83,7 +83,10 @@ var (
 	lastError   string
 	schedule    *Schedule
 	installing  bool
-	httpClient  = &http.Client{Timeout: 2 * time.Minute}
+
+	// scheduleRetryAt delays the next attempt after a failed one.
+	scheduleRetryAt time.Time
+	httpClient      = &http.Client{Timeout: 2 * time.Minute}
 
 	// restartFunc and executablePath are replaced in tests.
 	restartFunc    = common.RequestRestart
@@ -261,6 +264,7 @@ func ScheduleInstall(at time.Time, moderator string) (Schedule, error) {
 	}
 	next := Schedule{Version: latest.Tag, At: at.UTC(), Moderator: moderator}
 	schedule = &next
+	scheduleRetryAt = time.Time{}
 	mutex.Unlock()
 
 	if store != nil {
@@ -283,21 +287,41 @@ func CancelSchedule() error {
 	return nil
 }
 
+// scheduleRetryDelay is the time between two attempts of a scheduled update
+// that failed.
+const scheduleRetryDelay = 10 * time.Minute
+
 func runDueSchedule() {
 	mutex.Lock()
-	due := schedule != nil && !time.Now().Before(schedule.At) && !installing
+	now := time.Now()
+	due := schedule != nil && !now.Before(schedule.At) && !now.Before(scheduleRetryAt) && !installing
 	mutex.Unlock()
 	if !due {
 		return
 	}
 
-	if _, err := Check(); err != nil {
-		logging.Warn(moduleName, "Release check before scheduled install failed:", err)
+	_, checkErr := Check()
+	if checkErr != nil {
+		logging.Warn(moduleName, "Release check before scheduled install failed:", checkErr)
 	}
+
+	mutex.Lock()
+	upToDate := checkErr == nil && (latest == nil || !IsNewer(latest.Tag, common.Version))
+	mutex.Unlock()
+	if upToDate {
+		// The update was installed another way, or the release was withdrawn
+		logging.Notice(moduleName, "No newer release left to install, the scheduled update is cancelled")
+		if err := CancelSchedule(); err != nil {
+			logging.Error(moduleName, "Failed to cancel the scheduled update:", err)
+		}
+		return
+	}
+
 	if err := Install(); err != nil {
-		logging.Error(moduleName, "Scheduled update failed:", err)
+		logging.Error(moduleName, "Scheduled update failed, next attempt in", scheduleRetryDelay.String()+":", err)
 		mutex.Lock()
 		lastError = "Scheduled update failed: " + err.Error()
+		scheduleRetryAt = time.Now().Add(scheduleRetryDelay)
 		mutex.Unlock()
 	}
 }

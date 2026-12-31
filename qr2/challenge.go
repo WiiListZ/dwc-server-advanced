@@ -5,8 +5,6 @@ import (
 	"dwc-server-advanced/logging"
 	"fmt"
 	"net"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/logrusorgru/aurora/v3"
@@ -15,26 +13,13 @@ import (
 func sendChallenge(conn net.PacketConn, addr net.UDPAddr, session Session, lookupAddr uint64) {
 	challenge := session.Challenge
 	if challenge == "" {
-		// Generate challenge
-		addrString := strings.Split(addr.String(), ":")
-		var hexIP string
-		for _, i := range strings.Split(addrString[0], ".") {
-			val, err := strconv.ParseUint(i, 10, 64)
-			if err != nil {
-				panic(err)
-			}
-
-			hexIP += fmt.Sprintf("%02X", val)
+		ip := addr.IP.To4()
+		if ip == nil {
+			logging.Error("QR2", "Cannot challenge a client without an IPv4 address:", aurora.Cyan(addr.String()))
+			return
 		}
 
-		port, err := strconv.ParseUint(addrString[1], 10, 64)
-		if err != nil {
-			panic(err)
-		}
-
-		hexPort := fmt.Sprintf("%04X", port)
-
-		challenge = common.RandomString(6) + "00" + hexIP + hexPort
+		challenge = common.RandomString(6) + "00" + fmt.Sprintf("%X%04X", []byte(ip), addr.Port)
 		mutex.Lock()
 		if sessionPtr := sessions[lookupAddr]; sessionPtr != nil {
 			sessionPtr.Challenge = challenge
@@ -71,6 +56,6 @@ func sendChallenge(conn net.PacketConn, addr net.UDPAddr, session Session, looku
 		logging.Info("QR2", "Failed to send challenge to", aurora.Cyan(addr.String()))
 		mutex.Lock()
 		defer mutex.Unlock()
-		removeSession(lookupAddr)
+		removeSession(lookupAddr, "The game did not answer the challenge")
 	}()
 }

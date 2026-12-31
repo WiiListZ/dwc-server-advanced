@@ -1,7 +1,5 @@
-import { Search } from "lucide-react"
-
-import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import type { BanFilter } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
@@ -16,55 +14,50 @@ export function SearchInput({
   placeholder: string
   className?: string
 }) {
-  return (
-    <InputGroup className={cn("w-full sm:w-72", className)}>
-      <InputGroupAddon>
-        <Search />
-      </InputGroupAddon>
-      <InputGroupInput type="search" value={value} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} />
-    </InputGroup>
-  )
+  return <Input type="search" className={cn("w-full sm:w-64", className)} value={value} placeholder={placeholder} aria-label={placeholder} onChange={(e) => onChange(e.target.value)} />
 }
 
-export function Segmented<T extends string>({
+/** One choice out of a few, which narrows down the list next to it. */
+export function FilterSelect<T extends string>({
+  label,
   value,
   onChange,
   options,
   className,
 }: {
+  label: string
   value: T
   onChange: (value: T) => void
   options: { value: T; label: string; hidden?: boolean }[]
   className?: string
 }) {
   return (
-    <ToggleGroup
-      type="single"
-      variant="outline"
-      size="sm"
-      value={value}
-      onValueChange={(next) => next && onChange(next as T)}
-      className={cn("flex-wrap", className)}
-    >
-      {options
-        .filter((option) => !option.hidden)
-        .map((option) => (
-          <ToggleGroupItem key={option.value} value={option.value} className="px-3">
-            {option.label}
-          </ToggleGroupItem>
-        ))}
-    </ToggleGroup>
+    <Select value={value} onValueChange={(next) => onChange(next as T)}>
+      <SelectTrigger className={cn("w-full sm:w-40", className)} aria-label={label}>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {options
+          .filter((option) => !option.hidden)
+          .map((option) => (
+            <SelectItem key={option.value} value={option.value}>
+              {option.label}
+            </SelectItem>
+          ))}
+      </SelectContent>
+    </Select>
   )
 }
 
-export function BanFilterToggle({ value, onChange, showMine }: { value: BanFilter; onChange: (v: BanFilter) => void; showMine: boolean }) {
+export function BanFilterSelect({ value, onChange, showMine }: { value: BanFilter; onChange: (v: BanFilter) => void; showMine: boolean }) {
   return (
-    <Segmented
+    <FilterSelect
+      label="Show"
       value={value}
       onChange={onChange}
       options={[
-        { value: "all", label: "All" },
-        { value: "active", label: "Active" },
+        { value: "all", label: "All records" },
+        { value: "active", label: "Active bans" },
         { value: "expired", label: "Expired" },
         { value: "revoked", label: "Revoked" },
         { value: "kick", label: "Room kicks" },
@@ -76,13 +69,14 @@ export function BanFilterToggle({ value, onChange, showMine }: { value: BanFilte
 
 export type RoomFilter = "all" | "public" | "private"
 
-export function RoomFilterToggle({ value, onChange }: { value: RoomFilter; onChange: (v: RoomFilter) => void }) {
+export function RoomFilterSelect({ value, onChange }: { value: RoomFilter; onChange: (v: RoomFilter) => void }) {
   return (
-    <Segmented
+    <FilterSelect
+      label="Show"
       value={value}
       onChange={onChange}
       options={[
-        { value: "all", label: "All" },
+        { value: "all", label: "All rooms" },
         { value: "public", label: "Public" },
         { value: "private", label: "Private" },
       ]}

@@ -1,28 +1,30 @@
-import { Check, ChevronDown, Gamepad2, Link2, Monitor, Pencil, ShieldCheck, SlidersHorizontal, Unlink, UserRound } from "lucide-react"
 import { useCallback, useEffect, useState } from "react"
 import { toast } from "sonner"
 
 import { useConfirm } from "@/components/confirm"
-import { SiteHeader } from "@/components/site-header"
-import { UserAvatar } from "@/components/user-avatar"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { FormDialog } from "@/components/form-dialog"
+import { FormSection, FormSections } from "@/components/form-section"
+import { LoadError } from "@/components/load-error"
+import { OpenHostSteps } from "@/components/open-host-steps"
+import { PageHeading, SiteShell } from "@/components/site-header"
 import { StatusBadge } from "@/components/status-badge"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
 import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/ui/item"
-import { Label } from "@/components/ui/label"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
+import {
+  ResponsiveDialog,
+  ResponsiveDialogContent,
+  ResponsiveDialogDescription,
+  ResponsiveDialogHeader,
+  ResponsiveDialogTitle,
+} from "@/components/ui/responsive-dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Separator } from "@/components/ui/separator"
 import { Skeleton } from "@/components/ui/skeleton"
-import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   api,
   errorMessage,
@@ -32,217 +34,76 @@ import {
   type ConsoleSummary,
   type OpenHostMode,
   type OpenHostProfile,
-  type Session,
 } from "@/lib/api"
-import { fmtDate, roleLabel } from "@/lib/format"
+import { fmtDate, relativeTime } from "@/lib/format"
 import { PAGE_SIZES, loadDisplaySettings, saveDisplaySettings, useSession } from "@/lib/hooks"
+import { isLinked } from "@/lib/open-host"
 import { LOG_TYPES, RIGHT_GROUPS } from "@/lib/rights"
-import { OpenHostProfileRow } from "@/pages/settings-open-host"
-import { PublicProfileCard } from "@/pages/settings-profile"
+import { ConsoleLinkSteps } from "@/pages/settings-link"
+import { OpenHostProfileForm } from "@/pages/settings-open-host"
+import { PublicProfileForm } from "@/pages/settings-profile"
 
-const hasLinkedProfile = (account?: Account) => !!(account && (account.pid || account.linked_profiles?.length))
+const TABS = [
+  { id: "open-host", label: "Open Host" },
+  { id: "consoles", label: "Consoles" },
+  { id: "profile", label: "Profile" },
+  { id: "preferences", label: "Preferences" },
+]
 
-function RightsCard({ account }: { account: Account }) {
+function tabFromHash() {
+  const hash = window.location.hash.replace(/^#/, "")
+  return TABS.some((tab) => tab.id === hash) ? hash : TABS[0].id
+}
+
+function AccountRights({ account }: { account: Account }) {
   const owner = account.role === "owner"
   const rights = account.rights
   const groups = RIGHT_GROUPS.map((group) => ({
     title: group.title,
     items: group.items.filter((item) => owner || item.keys.some((key) => rights?.[key])).map((item) => item.label),
+    logs: group.items.some((item) => item.logsToggle) && (owner || rights?.view_logs),
   })).filter((group) => group.items.length)
   const logs = owner ? LOG_TYPES.map((t) => t.label) : LOG_TYPES.filter((t) => rights?.log_types?.includes(t.key)).map((t) => t.label)
 
+  if (!groups.length) return null
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Account rights</CardTitle>
-        <CardDescription>{owner ? "The owner always has every right." : "Rights granted to this account by the owner."}</CardDescription>
-      </CardHeader>
-      <CardContent>
-        {groups.length ? (
-          <div className="grid gap-5">
-            {groups.map((group) => (
-              <div key={group.title} className="grid content-start gap-2">
-                <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{group.title}</p>
-                <ul className="grid content-start gap-1.5">
-                  {group.items.map((label) => (
-                    <li key={label} className="flex gap-2 text-sm">
-                      <Check className="mt-0.5 size-4 shrink-0 text-success" /> {label}
-                    </li>
-                  ))}
-                  {group.title === "Logs access" && (owner || rights?.view_logs) && (
-                    <li className="text-xs text-muted-foreground">{logs.length ? `Visible log types: ${logs.join(", ")}` : "No log types visible."}</li>
-                  )}
-                </ul>
-              </div>
-            ))}
+    <FormSection title="Your rights" description={owner ? "The owner always has every right." : "The owner of this server gave them to your account."}>
+      <dl className="divide-y text-sm">
+        {groups.map((group) => (
+          <div key={group.title} className="grid gap-1 py-3 first:pt-0 last:pb-0 sm:grid-cols-3 sm:gap-4">
+            <dt className="font-medium">{group.title}</dt>
+            <dd className="text-muted-foreground sm:col-span-2">
+              <ul className="grid gap-1">
+                {group.items.map((label) => (
+                  <li key={label}>{label}</li>
+                ))}
+                {group.logs && <li className="text-xs">{logs.length ? `Log categories: ${logs.join(", ")}` : "No log categories picked, so the log is empty."}</li>}
+              </ul>
+            </dd>
           </div>
-        ) : (
-          <p className="text-sm text-muted-foreground">No special rights. Link a console to use Open Host and report players.</p>
-        )}
-      </CardContent>
-    </Card>
-  )
-}
-
-function ConsoleLinkCard({ session, onLinked }: { session: Session; onLinked: (account?: Account) => void }) {
-  const { confirm } = useConfirm()
-  const account = session.account!
-  const [identifier, setIdentifier] = useState("")
-  const [placeholder, setPlaceholder] = useState("")
-  const [pending, setPending] = useState<{ pid: number; placeholder: string } | null>(null)
-  const [code, setCode] = useState("")
-  const [busy, setBusy] = useState(false)
-  const linked = hasLinkedProfile(account)
-
-  async function start(event: React.FormEvent) {
-    event.preventDefault()
-    setBusy(true)
-    try {
-      const response = await post<{ pid: number; notice?: string }>("/api/panel/link/start", { identifier, placeholder })
-      setPending({ pid: response.pid, placeholder })
-      setCode("")
-      toast.success(response.notice || "Link code sent", { description: "Log in on the console to read the code." })
-    } catch (error) {
-      toast.error(errorMessage(error))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function complete(event: React.FormEvent) {
-    event.preventDefault()
-    if (!pending) return
-    setBusy(true)
-    try {
-      const response = await post<{ account?: Account }>("/api/panel/link/complete", { pid: pending.pid, code, placeholder: pending.placeholder })
-      setPending(null)
-      setIdentifier("")
-      setPlaceholder("")
-      toast.success("Console linked")
-      onLinked(response.account)
-    } catch (error) {
-      toast.error(errorMessage(error))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function unlinkAll() {
-    const ok = await confirm({
-      title: "Unlink all consoles?",
-      description: "Bans on the consoles stay applied.",
-      confirmLabel: "Unlink all",
-      destructive: true,
-    })
-    if (!ok) return
-    try {
-      const response = await post<{ account?: Account }>("/api/panel/link/unlink")
-      toast.success("Consoles unlinked")
-      onLinked(response.account)
-    } catch (error) {
-      toast.error(errorMessage(error))
-    }
-  }
-
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <Link2 className="size-4" /> Console link
-        </CardTitle>
-        <CardDescription>
-          Link one or more consoles by entering a code on any in-game profile on the console. Every profile on a linked console shares ban status.
-        </CardDescription>
-        <CardAction>{linked ? <StatusBadge tone="success">Linked</StatusBadge> : <Badge variant="outline">Not linked</Badge>}</CardAction>
-      </CardHeader>
-      <CardContent className="grid gap-6">
-        {linked && (
-          <Item variant="muted">
-            <ItemContent>
-              <ItemTitle>Console link active</ItemTitle>
-              <ItemDescription className="font-mono text-xs">
-                {[account.pid && `Primary PID ${account.pid}`, account.fc && `FC ${account.fc}`, account.linked_profiles?.length && `${account.linked_profiles.length} linked profiles`]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </ItemDescription>
-            </ItemContent>
-            <ItemActions>
-              <Button variant="destructive" size="sm" onClick={() => void unlinkAll()}>
-                <Unlink data-icon="inline-start" /> Unlink all
-              </Button>
-            </ItemActions>
-          </Item>
-        )}
-        {pending ? (
-          <form onSubmit={complete} className="grid gap-4">
-            <FieldGroup className="sm:max-w-sm">
-              <Field>
-                <FieldLabel htmlFor="link-code">Link code</FieldLabel>
-                <Input
-                  id="link-code"
-                  autoFocus
-                  required
-                  inputMode="numeric"
-                  maxLength={6}
-                  placeholder="000000"
-                  className="font-mono tracking-[0.4em]"
-                  value={code}
-                  onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
-                />
-                <FieldDescription>Sent to profile {pending.pid}. Log in on the console to see it.</FieldDescription>
-              </Field>
-            </FieldGroup>
-            <div className="flex gap-2">
-              <Button type="submit" disabled={busy || code.length < 6}>
-                {busy && <Spinner />} Link console
-              </Button>
-              <Button type="button" variant="outline" onClick={() => setPending(null)}>
-                Cancel
-              </Button>
-            </div>
-          </form>
-        ) : (
-          <form onSubmit={start} className="grid gap-4">
-            <FieldGroup className="grid gap-4 sm:grid-cols-2">
-              <Field>
-                <FieldLabel htmlFor="link-identifier">Friend code or profile ID</FieldLabel>
-                <Input id="link-identifier" required placeholder="1234-5678-9012" value={identifier} onChange={(e) => setIdentifier(e.target.value)} />
-              </Field>
-              <Field>
-                <FieldLabel htmlFor="link-placeholder">Console nickname</FieldLabel>
-                <Input id="link-placeholder" maxLength={80} placeholder="Living room Wii" value={placeholder} onChange={(e) => setPlaceholder(e.target.value)} />
-              </Field>
-            </FieldGroup>
-            <div>
-              <Button type="submit" disabled={busy || !identifier.trim()}>
-                {busy && <Spinner />} Send link code
-              </Button>
-            </div>
-          </form>
-        )}
-      </CardContent>
-    </Card>
+        ))}
+      </dl>
+    </FormSection>
   )
 }
 
 function consoleMeta(c: ConsoleSummary) {
-  return [
-    `ID ${c.id}`,
-    c.type || "Wii",
-    c.console_fc && `FC ${c.console_fc}`,
-    `assigned ${fmtDate(c.assigned_at || c.linked_at, "-")}`,
-    `last login ${fmtDate(c.last_login, "-")}`,
-  ]
-    .filter(Boolean)
-    .join(" · ")
+  return [c.type || "Wii", c.last_login ? `last online ${relativeTime(c.last_login)}` : "never online", `linked ${fmtDate(c.assigned_at || c.linked_at, "-")}`].join(" · ")
 }
 
-function ConsoleRow({ data, onChange, onUnlinked }: { data: ConsoleSummary; onChange: (c: ConsoleSummary[]) => void; onUnlinked: (a?: Account) => void }) {
+/** The nickname of a console, or its place in the list of the account. */
+function consoleLabel(consoles: ConsoleSummary[], id: number, nickname?: string) {
+  if (nickname) return nickname
+  const index = consoles.findIndex((c) => c.id === id)
+  return consoles.length === 1 || index < 0 ? "Your console" : `Console ${index + 1}`
+}
+
+/** One console with its game profiles. */
+function ConsoleTable({ data, label, onChange, onUnlinked }: { data: ConsoleSummary; label: string; onChange: (c: ConsoleSummary[]) => void; onUnlinked: (a?: Account) => void }) {
   const { confirm } = useConfirm()
   const [name, setName] = useState(data.placeholder || "")
   const [renaming, setRenaming] = useState(false)
   const [savingName, setSavingName] = useState(false)
-  const [open, setOpen] = useState(true)
   const profiles = list(data.profiles)
   const primary = profiles.find((p) => p.primary)
 
@@ -261,7 +122,7 @@ function ConsoleRow({ data, onChange, onUnlinked }: { data: ConsoleSummary; onCh
   }
 
   async function unlink() {
-    const ok = await confirm({ title: `Unlink ${data.placeholder || `console ${data.id}`}?`, confirmLabel: "Unlink", destructive: true })
+    const ok = await confirm({ title: `Unlink ${data.placeholder || "this console"}?`, description: "Its Open Host choice stays as it is, and you cannot change it until you link the console again. Bans stay too.", confirmLabel: "Unlink", destructive: true })
     if (!ok) return
     try {
       const response = await post<{ account?: Account }>("/api/panel/link/unlink", { console_id: data.id })
@@ -282,71 +143,83 @@ function ConsoleRow({ data, onChange, onUnlinked }: { data: ConsoleSummary; onCh
     }
   }
 
+  const chosen = primary ? String(primary.pid) : ""
   return (
-    <Collapsible open={open} onOpenChange={setOpen} className="rounded-lg border">
+    <div className="overflow-hidden rounded-lg border">
       <div className="flex flex-wrap items-center gap-3 p-3">
-        <CollapsibleTrigger asChild>
-          <Button variant="ghost" size="icon-sm" aria-label="Toggle console">
-            <ChevronDown className={open ? "" : "-rotate-90"} />
-          </Button>
-        </CollapsibleTrigger>
-        <div className="grid min-w-0 flex-1">
-          <span className="flex items-center gap-2 font-medium">
-            <Monitor className="size-4 text-muted-foreground" /> {data.placeholder || `Console ${data.id}`}
-            {data.has_ban && <StatusBadge tone="danger">banned</StatusBadge>}
-          </span>
-          <span className="truncate font-mono text-xs text-muted-foreground">{consoleMeta(data)}</span>
+        <div className="min-w-0 flex-1">
+          <h3 className="flex flex-wrap items-center gap-x-3 font-medium">
+            {label}
+            {data.has_ban && <StatusBadge tone="danger">Banned</StatusBadge>}
+          </h3>
+          <p className="text-sm text-muted-foreground">{consoleMeta(data)}</p>
         </div>
-        <div className="flex items-center gap-2">
-          <Button size="icon-sm" variant="outline" aria-label="Rename console" title="Rename console" onClick={() => { setName(data.placeholder || ""); setRenaming(true) }}>
-            <Pencil />
+        <div className="flex gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            aria-label={`Rename ${label}`}
+            onClick={() => {
+              setName(data.placeholder || "")
+              setRenaming(true)
+            }}
+          >
+            Rename
           </Button>
-          <Button size="sm" variant="destructive" onClick={() => void unlink()}>
+          <Button size="sm" variant="outline" aria-label={`Unlink ${label}`} onClick={() => void unlink()}>
             Unlink
           </Button>
         </div>
       </div>
-      <Dialog open={renaming} onOpenChange={setRenaming}>
-        <DialogContent>
-          <form className="grid gap-5" onSubmit={(event) => { event.preventDefault(); void saveName() }}>
-            <DialogHeader>
-              <DialogTitle>Rename console</DialogTitle>
-              <DialogDescription>Choose a nickname for {data.placeholder || `console ${data.id}`}.</DialogDescription>
-            </DialogHeader>
-            <Field>
-              <FieldLabel htmlFor={`console-name-${data.id}`}>Console nickname</FieldLabel>
-              <Input id={`console-name-${data.id}`} maxLength={80} placeholder={`Console ${data.id}`} value={name} onChange={(event) => setName(event.target.value)} autoFocus />
-            </Field>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setRenaming(false)}>Cancel</Button>
-              <Button type="submit" disabled={savingName}>{savingName ? <Spinner /> : null} Save</Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-      <CollapsibleContent>
-        <Separator />
-        <div className="p-3">
-          {profiles.length ? (
-            <RadioGroup value={primary ? String(primary.pid) : ""} onValueChange={(v) => void setPrimary(v)} className="gap-1.5">
-              {profiles.map((p) => (
-                <Label key={p.pid} htmlFor={`primary-${p.pid}`} className="flex items-center gap-3 rounded-md border p-3 font-normal has-data-[state=checked]:border-primary/50 has-data-[state=checked]:bg-muted/50">
-                  <RadioGroupItem id={`primary-${p.pid}`} value={String(p.pid)} />
-                  <div className="grid flex-1">
-                    <span className="font-medium">{p.name || `PID ${p.pid}`}</span>
-                    <span className="font-mono text-xs text-muted-foreground">{[`PID ${p.pid}`, p.fc && `FC ${p.fc}`].filter(Boolean).join(" · ")}</span>
-                  </div>
-                  {p.has_ban && <StatusBadge tone="danger">banned</StatusBadge>}
-                  {p.primary && <Badge>Primary</Badge>}
-                </Label>
-              ))}
-            </RadioGroup>
-          ) : (
-            <p className="text-sm text-muted-foreground">No game profiles seen on this console yet. Log in once on the Wii to populate this list.</p>
-          )}
-        </div>
-      </CollapsibleContent>
-    </Collapsible>
+      <RadioGroup value={chosen} onValueChange={(v) => void setPrimary(v)} aria-label={`Main profile of ${label}`} className="block border-t">
+        <Table>
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead className="w-16 px-3">Main</TableHead>
+              <TableHead className="px-3">Profile</TableHead>
+              <TableHead className="px-3">Friend code</TableHead>
+              <TableHead className="px-3 max-sm:hidden">PID</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {profiles.map((p) => (
+              <TableRow key={p.pid}>
+                <TableCell className="px-3">
+                  <RadioGroupItem value={String(p.pid)} aria-label={p.name || `Profile ${p.pid}`} />
+                </TableCell>
+                <TableCell className="px-3 whitespace-normal">
+                  <span className="block font-medium">{p.name || `Profile ${p.pid}`}</span>
+                  {p.has_ban && <StatusBadge tone="danger">Banned</StatusBadge>}
+                </TableCell>
+                <TableCell className="px-3 font-mono">{p.fc || "-"}</TableCell>
+                <TableCell className="px-3 font-mono text-muted-foreground max-sm:hidden">{p.pid}</TableCell>
+              </TableRow>
+            ))}
+            {!profiles.length && (
+              <TableRow className="hover:bg-transparent">
+                <TableCell colSpan={4} className="h-28 px-3 text-center whitespace-normal text-muted-foreground">
+                  No game profiles seen on this console yet. Go online once with a game and they show up here.
+                </TableCell>
+              </TableRow>
+            )}
+          </TableBody>
+        </Table>
+      </RadioGroup>
+      <FormDialog
+        open={renaming}
+        onClose={() => setRenaming(false)}
+        title="Rename console"
+        description="The nickname helps you tell your consoles apart. Only you see it."
+        submitLabel="Save"
+        busy={savingName}
+        onSubmit={() => void saveName()}
+      >
+        <Field>
+          <FieldLabel htmlFor={`console-name-${data.id}`}>Console nickname</FieldLabel>
+          <Input id={`console-name-${data.id}`} maxLength={80} placeholder="Living room Wii" value={name} onChange={(event) => setName(event.target.value)} autoFocus />
+        </Field>
+      </FormDialog>
+    </div>
   )
 }
 
@@ -354,12 +227,27 @@ export function SettingsPage() {
   const { session, setSession, reload } = useSession()
   const [consoles, setConsoles] = useState<ConsoleSummary[] | null>(null)
   const [openHost, setOpenHost] = useState<{ modes: OpenHostMode[]; profiles: OpenHostProfile[] } | null>(null)
+  const [openHostError, setOpenHostError] = useState("")
   const [display, setDisplay] = useState(loadDisplaySettings)
   const account = session?.account
-  const linked = hasLinkedProfile(account)
+  const linked = isLinked(account)
+  const [tab, setTab] = useState(tabFromHash)
+  const [linking, setLinking] = useState(false)
+  const { confirm } = useConfirm()
 
   useEffect(() => {
-    if (session && !session.authenticated) window.location.replace("/login")
+    const onHash = () => setTab(tabFromHash())
+    window.addEventListener("hashchange", onHash)
+    return () => window.removeEventListener("hashchange", onHash)
+  }, [])
+
+  function openTab(id: string) {
+    setTab(id)
+    window.history.replaceState(null, "", `#${id}`)
+  }
+
+  useEffect(() => {
+    if (session && !session.authenticated) window.location.replace(`/login?next=${encodeURIComponent("/settings" + window.location.hash)}`)
   }, [session])
 
   const loadConsoles = useCallback(async () => {
@@ -373,11 +261,12 @@ export function SettingsPage() {
   }, [])
 
   const loadOpenHost = useCallback(async () => {
+    setOpenHostError("")
     try {
       const response = await api<{ modes: OpenHostMode[]; profiles: OpenHostProfile[] }>("/api/panel/my/open-host")
       setOpenHost({ modes: list(response.modes), profiles: list(response.profiles) })
     } catch (error) {
-      toast.error(errorMessage(error))
+      setOpenHostError(errorMessage(error))
     }
   }, [])
 
@@ -388,7 +277,20 @@ export function SettingsPage() {
     else setOpenHost(null)
   }, [session?.authenticated, linked, loadConsoles, loadOpenHost])
 
+  async function unlinkAll() {
+    const ok = await confirm({ title: "Unlink all consoles?", description: "Their Open Host choices stay as they are, and you cannot change them until you link the consoles again. Bans stay too.", confirmLabel: "Unlink all", destructive: true })
+    if (!ok) return
+    try {
+      const response = await post<{ account?: Account }>("/api/panel/link/unlink")
+      toast.success("Consoles unlinked")
+      accountChanged(response.account)
+    } catch (error) {
+      toast.error(errorMessage(error))
+    }
+  }
+
   function accountChanged(next?: Account) {
+    setLinking(false)
     if (next && session) setSession({ ...session, account: next })
     else void reload()
     void loadConsoles()
@@ -402,181 +304,138 @@ export function SettingsPage() {
 
   if (!session?.authenticated || !account) {
     return (
-      <div className="min-h-svh bg-background">
-        <SiteHeader session={session} page="settings" subtitle="Account settings" />
-        <main className="mx-auto grid max-w-4xl gap-4 px-4 py-8">
-          <Skeleton className="h-10 w-48" />
-          <Skeleton className="h-40 w-full" />
+      <SiteShell session={session} page={tab === "open-host" ? "open-host" : "settings"}>
+        <div className="grid gap-6">
+          <Skeleton className="h-8 w-48" />
           <Skeleton className="h-60 w-full" />
-        </main>
-      </div>
+        </div>
+      </SiteShell>
     )
   }
 
-  const profilesByConsole = new Map<string, OpenHostProfile[]>()
-  for (const p of openHost?.profiles ?? []) {
-    const key = String(p.console_id || "unknown")
-    profilesByConsole.set(key, [...(profilesByConsole.get(key) ?? []), p])
-  }
-
-  const tabs = [
-    { id: "profile", label: "Profile", icon: UserRound },
-    { id: "consoles", label: "Consoles", icon: Monitor },
-    { id: "open-host", label: "Open Host", icon: Gamepad2, hidden: !linked },
-    { id: "preferences", label: "Preferences", icon: SlidersHorizontal },
-  ].filter((t) => !t.hidden)
-
   return (
-    <div className="min-h-svh bg-background">
-      <SiteHeader session={session} page="settings" subtitle="Account settings" />
-      <section className="border-b bg-muted/30">
-        <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-5 px-4 py-8">
-          <UserAvatar name={account.username} src={session.avatar_url} className="size-16" fallbackClassName="text-xl" />
-          <div className="grid gap-1.5">
-            <h1 className="text-2xl font-semibold tracking-tight">{account.username}</h1>
-            <div className="flex flex-wrap items-center gap-1.5 text-sm text-muted-foreground">
-              <Badge variant="secondary">
-                <ShieldCheck /> {roleLabel(account.role)}
-              </Badge>
-              {account.fc && <Badge variant="outline" className="font-mono">FC {account.fc}</Badge>}
-              {account.pid && <Badge variant="outline" className="font-mono">PID {account.pid}</Badge>}
-              <span>member since {new Date(account.created).toLocaleDateString()}</span>
-            </div>
-          </div>
-          {account.role !== "player" && (
-            <Button asChild className="ml-auto">
-              <a href="/panel/dashboard">Open moderation panel</a>
-            </Button>
-          )}
-        </div>
-      </section>
-      <main className="mx-auto max-w-5xl px-4 py-8">
-        <Tabs defaultValue="profile" orientation="vertical" className="flex-col gap-6 md:flex-row">
-          <TabsList variant="line" className="h-fit w-full shrink-0 flex-row items-stretch overflow-x-auto md:w-48 md:flex-col">
-            {tabs.map((t) => (
-              <TabsTrigger key={t.id} value={t.id} className="justify-start gap-2 px-3 py-2">
-                <t.icon /> {t.label}
+    <SiteShell session={session} page={tab === "open-host" ? "open-host" : "settings"}>
+      <Tabs value={tab} onValueChange={openTab} className="gap-8">
+        <PageHeading title="Settings" description={`Signed in as ${account.username}.`} />
+        <div className="overflow-x-auto border-b pb-1">
+          <TabsList variant="line" className="h-9! gap-4" aria-label="Settings">
+            {TABS.map((t) => (
+              <TabsTrigger key={t.id} value={t.id} className="px-0">
+                {t.label}
               </TabsTrigger>
             ))}
           </TabsList>
-          <div className="min-w-0 flex-1">
-            <TabsContent value="profile" className="grid gap-6">
-              {session.features?.profiles && <PublicProfileCard onAvatarChange={(url) => setSession({ ...session, avatar_url: url })} />}
-              <RightsCard account={account} />
-            </TabsContent>
-            <TabsContent value="consoles" className="grid gap-6">
-              <ConsoleLinkCard session={session} onLinked={accountChanged} />
-              {consoles && consoles.length > 0 && (
-                <Card>
-                  <CardHeader>
-                    <CardTitle>Assigned consoles</CardTitle>
-                    <CardDescription>
-                      {consoles.length} console{consoles.length === 1 ? "" : "s"} linked to this account. Nicknames are only shown to you. Pick the primary profile for each console.
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent className="grid gap-3">
-                    {consoles.map((c) => (
-                      <ConsoleRow key={c.id} data={c} onChange={setConsoles} onUnlinked={accountChanged} />
+        </div>
+
+        <TabsContent value="open-host">
+          {!linked ? (
+            <FormSection title="Link your console first" description="Open Host is ready for every player. It only needs to know which game profiles are yours.">
+              <div className="grid justify-items-start gap-6">
+                <OpenHostSteps session={session} />
+                <Button onClick={() => openTab("consoles")}>Link a console</Button>
+              </div>
+            </FormSection>
+          ) : openHostError ? (
+            <LoadError title="Open Host settings could not be loaded" message={openHostError} onRetry={() => void loadOpenHost()} />
+          ) : !openHost ? (
+            <Skeleton className="h-60 w-full" />
+          ) : (
+            <div className="grid gap-8">
+              <p className="max-w-prose text-sm text-muted-foreground">Choose who can join the matches you host with just your friend code. Changes apply right away, even while you are playing.</p>
+              {openHost.profiles.length ? (
+                <FormSections>
+                  {openHost.profiles.map((p) => (
+                    <OpenHostProfileForm key={p.pid} profile={p} modes={openHost.modes} console={consoleLabel(consoles ?? [], Number(p.console_id), p.console_name)} />
+                  ))}
+                </FormSections>
+              ) : (
+                <Empty className="border">
+                  <EmptyHeader>
+                    <EmptyTitle>No game profiles yet</EmptyTitle>
+                    <EmptyDescription>Go online once with a game on your console. Its profile shows up here.</EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              )}
+            </div>
+          )}
+        </TabsContent>
+
+        <TabsContent value="consoles">
+          {!consoles ? (
+            <Skeleton className="h-60 w-full" />
+          ) : consoles.length || linked ? (
+            <FormSection title="Your consoles" description="Every profile on a console shares its bans. The main profile is the one shown on your account and in rooms.">
+              <div className="grid gap-4">
+                {consoles.map((c) => (
+                  <ConsoleTable key={c.id} data={c} label={consoleLabel(consoles, c.id, c.placeholder)} onChange={setConsoles} onUnlinked={accountChanged} />
+                ))}
+                <div className="flex flex-wrap gap-2">
+                  <Button onClick={() => setLinking(true)}>Link another console</Button>
+                  {(consoles.length > 1 || !consoles.length) && (
+                    <Button variant="destructive" onClick={() => void unlinkAll()}>
+                      Unlink all consoles
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </FormSection>
+          ) : (
+            <FormSection title="Link your console" description="You need it to use Open Host and to report players.">
+              <ConsoleLinkSteps onLinked={accountChanged} />
+            </FormSection>
+          )}
+        </TabsContent>
+
+        <TabsContent value="profile">
+          <FormSections>
+            {session.features?.profiles && <PublicProfileForm onAvatarChange={(url) => setSession({ ...session, avatar_url: url })} />}
+            <AccountRights account={account} />
+          </FormSections>
+        </TabsContent>
+
+        <TabsContent value="preferences">
+          <FormSection title="Lists" description="Saved in this browser, for the pages of rooms, players and bans.">
+            <FieldGroup>
+              <Field orientation="horizontal">
+                <FieldContent>
+                  <FieldLabel htmlFor="auto-refresh">Live updates</FieldLabel>
+                  <FieldDescription>Refresh rooms, players and bans every 10 seconds.</FieldDescription>
+                </FieldContent>
+                <Switch id="auto-refresh" checked={display.autoRefresh} onCheckedChange={(v) => updateDisplay({ ...display, autoRefresh: v })} />
+              </Field>
+              <Field orientation="horizontal">
+                <FieldContent>
+                  <FieldLabel htmlFor="page-size">Rows per page</FieldLabel>
+                  <FieldDescription>In the lists of players and bans.</FieldDescription>
+                </FieldContent>
+                <Select value={String(display.pageSize)} onValueChange={(v) => updateDisplay({ ...display, pageSize: Number(v) })}>
+                  <SelectTrigger id="page-size" className="w-24">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {PAGE_SIZES.map((size) => (
+                      <SelectItem key={size} value={String(size)}>
+                        {size}
+                      </SelectItem>
                     ))}
-                  </CardContent>
-                </Card>
-              )}
-
-            </TabsContent>
-            <TabsContent value="open-host" className="grid gap-6">
-              {linked && (
-                <Card>
-                  <CardHeader>
-                    <CardTitle className="flex items-center gap-2">
-                      <Gamepad2 className="size-4" /> Open Host
-                    </CardTitle>
-                    <CardDescription>
-                      Auto-accepts incoming friend requests so anyone with your friend code can join matches you host. Restricted users are still blocked. Changes apply live.
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent className="grid gap-4">
-                    {!openHost ? (
-                      <Skeleton className="h-24 w-full" />
-                    ) : openHost.profiles.length ? (
-                      <>
-                        <div className="grid gap-2 sm:grid-cols-3">
-                          {openHost.modes.map((m) => (
-                            <div key={m.value} className="rounded-lg border p-3">
-                              <p className="text-sm font-medium">{m.label}</p>
-                              <p className="text-xs text-muted-foreground">{m.description}</p>
-                            </div>
-                          ))}
-                        </div>
-                        <ItemGroup className="gap-3">
-                          {[...profilesByConsole.entries()].map(([consoleId, profiles]) => (
-                            <div key={consoleId} className="grid gap-2">
-                              <p className="flex items-center gap-2 text-xs font-medium text-muted-foreground uppercase">
-                                <Monitor className="size-3.5" /> {profiles[0].console_name || `Console ${consoleId}`}
-                              </p>
-                              {profiles.map((p) => (
-                                <OpenHostProfileRow key={p.pid} profile={p} modes={openHost.modes} />
-                              ))}
-                            </div>
-                          ))}
-                        </ItemGroup>
-                      </>
-                    ) : (
-                      <Empty className="border">
-                        <EmptyHeader>
-                          <EmptyMedia variant="icon">
-                            <Gamepad2 />
-                          </EmptyMedia>
-                          <EmptyTitle>No game profiles yet</EmptyTitle>
-                          <EmptyDescription>Log in once on the Wii to populate this list.</EmptyDescription>
-                        </EmptyHeader>
-                      </Empty>
-                    )}
-                  </CardContent>
-                </Card>
-              )}
-
-            </TabsContent>
-            <TabsContent value="preferences" className="grid gap-6">
-              <Card>
-                <CardHeader>
-                  <CardTitle>Display preferences</CardTitle>
-                  <CardDescription>Saved in this browser. Applies to the public status page.</CardDescription>
-                </CardHeader>
-                <CardContent>
-                  <FieldGroup>
-                    <Field orientation="horizontal">
-                      <FieldContent>
-                        <FieldLabel htmlFor="auto-refresh">Auto refresh</FieldLabel>
-                        <FieldDescription>Refresh the public status page every 10 seconds.</FieldDescription>
-                      </FieldContent>
-                      <Switch id="auto-refresh" checked={display.autoRefresh} onCheckedChange={(v) => updateDisplay({ ...display, autoRefresh: v })} />
-                    </Field>
-                    <Separator />
-                    <Field orientation="horizontal">
-                      <FieldContent>
-                        <FieldLabel htmlFor="page-size">Rows per page</FieldLabel>
-                        <FieldDescription>For the user and ban tables on the public status page.</FieldDescription>
-                      </FieldContent>
-                      <Select value={String(display.pageSize)} onValueChange={(v) => updateDisplay({ ...display, pageSize: Number(v) })}>
-                        <SelectTrigger id="page-size" className="w-24">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {PAGE_SIZES.map((size) => (
-                            <SelectItem key={size} value={String(size)}>
-                              {size}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </Field>
-                  </FieldGroup>
-                </CardContent>
-              </Card>
-            </TabsContent>
+                  </SelectContent>
+                </Select>
+              </Field>
+            </FieldGroup>
+          </FormSection>
+        </TabsContent>
+      </Tabs>
+      <ResponsiveDialog open={linking} onOpenChange={setLinking}>
+        <ResponsiveDialogContent className="sm:max-w-lg">
+          <ResponsiveDialogHeader>
+            <ResponsiveDialogTitle>Link another console</ResponsiveDialogTitle>
+            <ResponsiveDialogDescription>Every game profile on it comes along.</ResponsiveDialogDescription>
+          </ResponsiveDialogHeader>
+          <div className="max-sm:px-4 max-sm:pb-6">
+            <ConsoleLinkSteps onLinked={accountChanged} onCancel={() => setLinking(false)} />
           </div>
-        </Tabs>
-      </main>
-    </div>
+        </ResponsiveDialogContent>
+      </ResponsiveDialog>
+    </SiteShell>
   )
 }

@@ -471,7 +471,7 @@ func isPlayerInfoValid(playerInfoString string) (string, bool) {
 		return "", false
 	}
 
-	playerInfo.MiiData.ClearMiiInfo()
+	playerInfo.MiiData = playerInfo.MiiData.ClearMiiInfo()
 
 	fixedPlayerInfoByteArray := new(bytes.Buffer)
 	err = binary.Write(fixedPlayerInfoByteArray, binary.BigEndian, playerInfo)
@@ -492,11 +492,8 @@ func filterMarioKartWiiFriendInfo(value string, isOwner bool) (string, Result) {
 	}
 
 	binaryData, err := base64.StdEncoding.DecodeString(value)
-	// Shouldn't error after validation
-	common.ShouldNotError(err)
-
-	// Only change if the Mii checksum is valid
-	if len(binaryData) < 0x4C {
+	// Shouldn't error after validation. Only change if the Mii checksum is valid
+	if err != nil || len(binaryData) < 0x4C {
 		return value, ResultSuccess
 	}
 

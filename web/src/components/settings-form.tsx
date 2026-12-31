@@ -1,16 +1,17 @@
 import { Plus, Trash2 } from "lucide-react"
-import type { ReactNode } from "react"
+import { useState, type ReactNode } from "react"
 
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
+import { Checkbox } from "@/components/ui/checkbox"
+import { Field, FieldContent, FieldDescription, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Label } from "@/components/ui/label"
 import { Separator } from "@/components/ui/separator"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { DEVICE_ID_MODES, LOG_LEVELS, LOG_OUTPUTS, WEBHOOK_EVENTS, type ServerSettings } from "@/lib/server-settings"
+import { LOG_TYPES } from "@/lib/rights"
+import { DEVICE_ID_MODES, LOG_LEVELS, LOG_OUTPUTS, type EventType, type ServerSettings, type WebhookSettings } from "@/lib/server-settings"
 
 export type SettingsSection = "general" | "network" | "https" | "database" | "clients" | "moderation" | "updates" | "events" | "advanced"
 
@@ -94,23 +95,84 @@ function SelectField<T extends string | number>({
   )
 }
 
-export function SettingsCard({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
+// WebhookEvents picks what one webhook reports: everything, or single events.
+function WebhookEvents({ id, hook, eventTypes, onChange }: { id: string; hook: WebhookSettings; eventTypes: EventType[]; onChange: (types: string[]) => void }) {
+  const all = hook.eventTypes.includes("all")
+  const [picking, setPicking] = useState(!all)
+  const known = new Set(eventTypes.map((event) => event.type))
+  // Events typed into config.yml that this server does not list are kept.
+  const unknown = hook.eventTypes.filter((type) => type !== "all" && !known.has(type)).map((type) => ({ type, category: "other", label: type }))
+  const groups = [...LOG_TYPES.map((t) => ({ key: t.key as string, label: t.label as string })), { key: "other", label: "Other" }]
+    .map((group) => ({ ...group, events: [...eventTypes, ...unknown].filter((event) => event.category === group.key) }))
+    .filter((group) => group.events.length)
+  const chosen = new Set(hook.eventTypes)
+
+  function toggle(types: string[], on: boolean) {
+    const next = new Set(hook.eventTypes.filter((type) => type !== "all"))
+    for (const type of types) on ? next.add(type) : next.delete(type)
+    onChange([...next])
+  }
+
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>{title}</CardTitle>
-        {description && <CardDescription>{description}</CardDescription>}
-      </CardHeader>
-      <CardContent>
-        <FieldGroup>{children}</FieldGroup>
-      </CardContent>
-    </Card>
+    <div className="grid gap-3">
+      <Field>
+        <FieldLabel htmlFor={`${id}-mode`}>Events</FieldLabel>
+        <Select
+          value={picking ? "some" : "all"}
+          onValueChange={(value) => {
+            setPicking(value === "some")
+            onChange(value === "all" ? ["all"] : [])
+          }}
+        >
+          <SelectTrigger id={`${id}-mode`} className="w-full sm:w-64">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All events</SelectItem>
+            <SelectItem value="some">Only the events I pick</SelectItem>
+          </SelectContent>
+        </Select>
+        {picking && !hook.eventTypes.length && <FieldDescription>Pick at least one event. Without one, every event is sent.</FieldDescription>}
+      </Field>
+      {picking && (
+        <div className="scrollbar-thin grid max-h-80 gap-4 overflow-y-auto rounded-lg border p-3">
+          {groups.map((group) => {
+            const on = group.events.filter((event) => chosen.has(event.type)).length
+            return (
+              <fieldset key={group.key} className="grid gap-2">
+                <legend className="sr-only">{group.label}</legend>
+                <Label className="flex w-fit items-center gap-2">
+                  <Checkbox
+                    checked={on === group.events.length ? true : on ? "indeterminate" : false}
+                    onCheckedChange={(checked) =>
+                      toggle(
+                        group.events.map((event) => event.type),
+                        checked === true,
+                      )
+                    }
+                  />
+                  {group.label}
+                </Label>
+                <div className="grid gap-x-4 gap-y-1.5 pl-6 sm:grid-cols-2">
+                  {group.events.map((event) => (
+                    <Label key={event.type} title={event.type} className="flex items-start gap-2 text-sm font-normal text-muted-foreground has-data-[state=checked]:text-foreground">
+                      <Checkbox className="mt-0.5" checked={chosen.has(event.type)} onCheckedChange={(checked) => toggle([event.type], checked === true)} />
+                      <span className="min-w-0 leading-snug">{event.label}</span>
+                    </Label>
+                  ))}
+                </div>
+              </fieldset>
+            )
+          })}
+        </div>
+      )}
+    </div>
   )
 }
 
 // SettingsFields renders one group of server settings. The setup wizard and
 // the panel's server settings share it.
-export function SettingsFields({ section, value: s, onChange, setup }: FormProps & { section: SettingsSection; setup?: boolean }) {
+export function SettingsFields({ section, value: s, onChange, setup, eventTypes = [] }: FormProps & { section: SettingsSection; setup?: boolean; eventTypes?: EventType[] }) {
   const set = <K extends keyof ServerSettings>(key: K) => (v: ServerSettings[K]) => onChange({ ...s, [key]: v })
 
   switch (section) {
@@ -204,8 +266,8 @@ export function SettingsFields({ section, value: s, onChange, setup }: FormProps
           <SwitchField id="requirePayloadFeatures" label="Require payload features for Wii clients" description="Reject Wii clients without a verified payload at login. DNS-only and NoSSL clients cannot connect; Nintendo DS clients are unaffected. Leave off to allow both client types." checked={s.requirePayloadFeatures} onChange={set("requirePayloadFeatures")} />
           <SwitchField id="allowNoSSL" label="Allow NoSSL cheat / DNS-patched clients" description="Turn on for local Dolphin setups; see docs/LOCAL_SETUP.md." checked={s.allowNoSSLCheatClients} onChange={set("allowNoSSLCheatClients")} />
           <SwitchField id="allowDolphin" label="Allow default Dolphin keys" description="Lets Dolphin users connect without a dumped NAND." checked={s.allowDefaultDolphinKeys} onChange={set("allowDefaultDolphinKeys")} />
-          <SwitchField id="allowNoDevice" label="Allow connecting without a device ID" checked={s.allowConnectWithoutDeviceID} onChange={set("allowConnectWithoutDeviceID")} />
-          <SelectField id="multiDevice" label="Multiple device IDs per profile" value={s.allowMultipleDeviceIDs} options={DEVICE_ID_MODES} onChange={set("allowMultipleDeviceIDs")} />
+          <SwitchField id="allowNoDevice" label="Allow connecting without a device ID" description="A device ID ties a ban to the console. Players without one are harder to keep out." checked={s.allowConnectWithoutDeviceID} onChange={set("allowConnectWithoutDeviceID")} />
+          <SelectField id="multiDevice" label="Profiles used on more than one console" description="When the answer is yes, a profile can also log in from another console, such as a replaced Wii or Dolphin. Other logins are refused." value={s.allowMultipleDeviceIDs} options={DEVICE_ID_MODES} onChange={set("allowMultipleDeviceIDs")} />
         </>
       )
     case "moderation":
@@ -241,7 +303,7 @@ export function SettingsFields({ section, value: s, onChange, setup }: FormProps
     case "events":
       return (
         <>
-          <SwitchField id="logEventsDb" label="Store events in the database" description="Needed for the Activity timeline in the panel." checked={s.logEventsToDatabase} onChange={set("logEventsToDatabase")} />
+          <SwitchField id="logEventsDb" label="Store events in the database" description="Without this, the Activity page misses security alerts, network events, logins, and matches." checked={s.logEventsToDatabase} onChange={set("logEventsToDatabase")} />
           <Separator />
           <div className="grid gap-3">
             <div className="flex items-center justify-between">
@@ -257,26 +319,16 @@ export function SettingsFields({ section, value: s, onChange, setup }: FormProps
                 <div key={i} className="grid gap-3 rounded-lg border p-3">
                   <div className="flex items-center gap-2">
                     <Switch checked={hook.enabled} onCheckedChange={(enabled) => update({ enabled })} aria-label="Webhook enabled" />
-                    <Input className="font-mono" placeholder="https://discord.com/api/webhooks/…" value={hook.url} onChange={(e) => update({ url: e.target.value })} />
+                    <Input className="font-mono" aria-label="Webhook address" placeholder="https://discord.com/api/webhooks/…" value={hook.url} onChange={(e) => update({ url: e.target.value })} />
                     <Button type="button" size="icon" variant="ghost" aria-label="Remove webhook" onClick={() => onChange({ ...s, webhooks: s.webhooks.filter((_, j) => j !== i) })}>
                       <Trash2 />
                     </Button>
                   </div>
-                  <Input placeholder="Author name" value={hook.author} onChange={(e) => update({ author: e.target.value })} />
-                  <ToggleGroup
-                    type="multiple"
-                    variant="outline"
-                    size="sm"
-                    value={hook.eventTypes}
-                    onValueChange={(types) => update({ eventTypes: types.includes("all") && !hook.eventTypes.includes("all") ? ["all"] : types.filter((t) => t !== "all" || types.length === 1) })}
-                    className="flex-wrap justify-start"
-                  >
-                    {WEBHOOK_EVENTS.map((t) => (
-                      <ToggleGroupItem key={t} value={t} className="px-2 font-mono text-[11px]">
-                        {t}
-                      </ToggleGroupItem>
-                    ))}
-                  </ToggleGroup>
+                  <Field>
+                    <FieldLabel htmlFor={`webhook-${i}-author`}>Name shown in Discord</FieldLabel>
+                    <Input id={`webhook-${i}-author`} value={hook.author} onChange={(e) => update({ author: e.target.value })} />
+                  </Field>
+                  <WebhookEvents id={`webhook-${i}`} hook={hook} eventTypes={eventTypes} onChange={(types) => update({ eventTypes: types })} />
                 </div>
               )
             })}

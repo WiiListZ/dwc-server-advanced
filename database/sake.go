@@ -151,7 +151,7 @@ func (c *Connection) GetSakeRecords(gameId int, ownerIds []int32, tableId string
 		records = append(records, record)
 	}
 
-	return records, nil
+	return records, rows.Err()
 }
 
 func (c *Connection) UpdateSakeRecord(record SakeRecord, ownerId int32) error {

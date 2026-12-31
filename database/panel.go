@@ -4,6 +4,8 @@ import (
 	"dwc-server-advanced/common"
 	"encoding/json"
 	"errors"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -136,6 +138,7 @@ type PanelRoomReportSummary struct {
 	ModeratorReportCount int       `json:"moderator_reports"`
 	UserReportCount      int       `json:"user_reports"`
 	LastReported         time.Time `json:"last_reported"`
+	LastReason           string    `json:"last_reason"`
 }
 
 type PanelRoomReportDetail struct {
@@ -197,6 +200,7 @@ func DefaultPanelRights(role string) PanelRights {
 	case "player":
 		rights.PrivateRoomKick = true
 		rights.ReportPlayers = true
+		rights.OpenHost = true
 	}
 	return rights
 }
@@ -352,6 +356,9 @@ func (c *Connection) UpdatePanelTables() error {
 		CREATE INDEX IF NOT EXISTS events_event_time_idx
 			ON public.events (event_time);
 
+		CREATE INDEX IF NOT EXISTS events_type_time_idx
+			ON public.events (event_type, event_time DESC);
+
 		CREATE TABLE IF NOT EXISTS public.panel_ban_history (
 			id serial PRIMARY KEY,
 			profile_id bigint NOT NULL,
@@ -371,32 +378,6 @@ func (c *Connection) UpdatePanelTables() error {
 
 		CREATE INDEX IF NOT EXISTS panel_ban_history_visible_idx
 			ON public.panel_ban_history (issued, expires, revoked);
-
-		INSERT INTO public.panel_ban_history (
-			profile_id, gsbrcd, ingame_name, reason, reason_hidden, moderator, tos, issued, expires, revoked
-		)
-		SELECT u.profile_id,
-		       COALESCE(u.gsbrcd, ''),
-		       COALESCE(u.last_ingamesn, ''),
-		       u.ban_reason,
-		       u.ban_reason_hidden,
-		       u.ban_moderator,
-		       u.ban_tos,
-		       u.ban_issued,
-		       u.ban_expires,
-		       u.ban_revoked
-		FROM public.users u
-		WHERE u.ban_issued IS NOT NULL
-		  AND (
-		       (u.has_ban = true AND (u.ban_expires IS NULL OR u.ban_expires > CURRENT_TIMESTAMP - INTERVAL '1 month'))
-		    OR (u.has_ban = false AND u.ban_revoked IS NOT NULL AND u.ban_revoked > CURRENT_TIMESTAMP - INTERVAL '1 month')
-		  )
-		  AND NOT EXISTS (
-		    SELECT 1
-		    FROM public.panel_ban_history h
-		    WHERE h.profile_id = u.profile_id
-		      AND h.issued = u.ban_issued
-		  );
 
 		CREATE TABLE IF NOT EXISTS public.panel_accounts (
 			id serial PRIMARY KEY,
@@ -483,12 +464,6 @@ func (c *Connection) UpdatePanelTables() error {
 		  AND can_manage_rooms_join = false
 		  AND can_manage_rooms_delete = false
 		  AND can_manage_rooms_end_game = false;
-
-		UPDATE public.panel_accounts
-		SET log_types = 'ban,unban,kick,message,match,security,network,ghost,session,panel,error'
-		WHERE role IN ('owner', 'moderator')
-		  AND can_view_logs = true
-		  AND COALESCE(log_types, '') = '';
 
 		UPDATE public.panel_accounts
 		SET can_view_users = false,
@@ -710,7 +685,22 @@ func (c *Connection) UpdatePanelTables() error {
 		ALTER TABLE IF EXISTS public.panel_room_reports
 			ADD IF NOT EXISTS reporter_type character varying NOT NULL DEFAULT 'user';
 	`)
-	return err
+	if err != nil {
+		return err
+	}
+	if err := c.UpdateSettingsTable(); err != nil {
+		return err
+	}
+	if err := c.splitSharedConsoles(); err != nil {
+		return err
+	}
+	if err := c.repairBanHistory(); err != nil {
+		return err
+	}
+	if err := c.grantLogTypes(); err != nil {
+		return err
+	}
+	return c.grantOpenHostByDefault()
 }
 
 func (c *Connection) HasPanelAccounts() (bool, error) {
@@ -812,6 +802,8 @@ func (c *Connection) GetPanelAccountByUsername(username string) (PanelAccount, [
 		FROM public.panel_accounts a
 		LEFT JOIN public.users u ON u.profile_id = a.profile_id
 		WHERE lower(a.username) = lower($1)
+		ORDER BY (a.username = $1) DESC, a.id
+		LIMIT 1
 	`, username).Scan(
 		&account.ID,
 		&account.Username,
@@ -1549,6 +1541,23 @@ func (c *Connection) IsProfileLinkedToOtherPanelAccount(profileID uint32, accoun
 	return exists, err
 }
 
+// IsStaffProfile reports whether the profile is linked to the panel account of
+// an owner or moderator.
+func (c *Connection) IsStaffProfile(profileID uint32) (bool, error) {
+	var staff bool
+	err := c.pool.QueryRow(c.ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM public.panel_accounts a
+			LEFT JOIN public.consoles c ON c.account_id = a.id
+			LEFT JOIN public.users u ON u.console_id = c.id
+			WHERE a.role IN ('owner', 'moderator')
+			  AND (a.profile_id = $1 OR u.profile_id = $1)
+		)
+	`, profileID).Scan(&staff)
+	return staff, err
+}
+
 func (c *Connection) CreatePanelProfileLinkCode(accountID int, profileID uint32, codeHash string, expiresAt time.Time) error {
 	tx, err := c.pool.Begin(c.ctx)
 	if err != nil {
@@ -2193,7 +2202,8 @@ func (c *Connection) ListRoomReportSummaries() ([]PanelRoomReportSummary, error)
 			SELECT DISTINCT ON (target_profile_id)
 			       target_profile_id,
 			       target_ingame_name,
-			       target_friend_code
+			       target_friend_code,
+			       reason
 			FROM public.panel_room_reports
 			ORDER BY target_profile_id, created_at DESC, id DESC
 		)
@@ -2204,7 +2214,8 @@ func (c *Connection) ListRoomReportSummaries() ([]PanelRoomReportSummary, error)
 		       counts.report_count,
 		       counts.moderator_report_count,
 		       counts.user_report_count,
-		       counts.last_reported
+		       counts.last_reported,
+		       COALESCE(latest.reason, '')
 		FROM counts
 		LEFT JOIN latest ON latest.target_profile_id = counts.target_profile_id
 		LEFT JOIN public.users u ON u.profile_id = counts.target_profile_id
@@ -2219,7 +2230,7 @@ func (c *Connection) ListRoomReportSummaries() ([]PanelRoomReportSummary, error)
 	for rows.Next() {
 		var summary PanelRoomReportSummary
 		var gsbrcd string
-		if err := rows.Scan(&summary.ProfileID, &summary.InGameName, &summary.FriendCode, &gsbrcd, &summary.ReportCount, &summary.ModeratorReportCount, &summary.UserReportCount, &summary.LastReported); err != nil {
+		if err := rows.Scan(&summary.ProfileID, &summary.InGameName, &summary.FriendCode, &gsbrcd, &summary.ReportCount, &summary.ModeratorReportCount, &summary.UserReportCount, &summary.LastReported, &summary.LastReason); err != nil {
 			return nil, err
 		}
 		if summary.FriendCode == "" && len(gsbrcd) >= 4 {
@@ -2489,29 +2500,21 @@ func (c *Connection) ListPanelEventLogs(fromTime, toTime time.Time, includePriva
 				return nil, err
 			}
 		}
-		parts := []string{}
-		if gameName != "" {
-			parts = append(parts, gameName)
-		}
-		if matchType != "" {
-			parts = append(parts, matchType)
-		}
+		details := logDetails{}
+		details.add("game_name", gameName)
+		details.add("type", matchType)
 		if raceNum > 0 {
-			parts = append(parts, "race "+strconv.Itoa(raceNum))
+			details.add("race", strconv.Itoa(raceNum))
 		}
 		if course >= 0 {
-			parts = append(parts, "course "+strconv.Itoa(course))
+			details.add("course", strconv.Itoa(course))
 		}
 		if cc >= 0 {
-			parts = append(parts, "class "+strconv.Itoa(cc))
+			details.add("engine_class", strconv.Itoa(cc))
 		}
-		if region != "" {
-			parts = append(parts, "rk "+region)
-		}
-		parts = append(parts, strconv.Itoa(playerCount)+"p")
-		if playerSummary := panelMatchPlayersSummary(players); playerSummary != "" {
-			parts = append(parts, playerSummary)
-		}
+		details.add("region", region)
+		details.add("player_count", strconv.Itoa(playerCount))
+		details.add("players", panelMatchPlayersSummary(players))
 		summary := "Match in room " + roomID
 		if hostName != "" {
 			summary += " hosted by " + hostName
@@ -2526,7 +2529,7 @@ func (c *Connection) ListPanelEventLogs(fromTime, toTime time.Time, includePriva
 			Summary:    summary,
 			TargetName: hostName,
 			RoomID:     roomID,
-			Extra:      strings.Join(parts, " | "),
+			Extra:      details.String(),
 		}
 		if hostPID.Status == pgtype.Present && hostPID.Int > 0 {
 			ev.TargetPID = uint32(hostPID.Int)
@@ -2534,6 +2537,9 @@ func (c *Connection) ListPanelEventLogs(fromTime, toTime time.Time, includePriva
 		events = append(events, ev)
 	}
 	matchRows.Close()
+	if err := matchRows.Err(); err != nil {
+		return nil, err
+	}
 
 	banRows, err := c.pool.Query(c.ctx, `
 		SELECT h.id,
@@ -2576,15 +2582,11 @@ func (c *Connection) ListPanelEventLogs(fromTime, toTime time.Time, includePriva
 		}
 
 		if issued.Status == pgtype.Present && !issued.Time.Before(fromTime) && issued.Time.Before(toTime) {
-			label := "Ban"
-			if tos {
-				label = "TOS ban"
-			}
 			target := name
 			if target == "" {
 				target = "PID " + strconv.FormatUint(uint64(pid), 10)
 			}
-			summary := label + " issued on " + target
+			summary := "Ban issued on " + target
 			if moderator != "" {
 				summary += " by " + moderator
 			}
@@ -2634,6 +2636,9 @@ func (c *Connection) ListPanelEventLogs(fromTime, toTime time.Time, includePriva
 		}
 	}
 	banRows.Close()
+	if err := banRows.Err(); err != nil {
+		return nil, err
+	}
 
 	kickRows, err := c.pool.Query(c.ctx, `
 		SELECT k.id, k.room_id, COALESCE(k.game_name, ''), k.owner_profile_id, k.target_profile_id,
@@ -2677,10 +2682,13 @@ func (c *Connection) ListPanelEventLogs(fromTime, toTime time.Time, includePriva
 			TargetFC:   targetFC,
 			RoomID:     roomID,
 			Reason:     reason,
-			Extra:      gameName,
+			Extra:      logDetails{}.with("game_name", gameName).String(),
 		})
 	}
 	kickRows.Close()
+	if err := kickRows.Err(); err != nil {
+		return nil, err
+	}
 
 	msgRows, err := c.pool.Query(c.ctx, `
 		SELECT m.id, m.profile_id, COALESCE(u.last_ingamesn, ''), COALESCE(u.gsbrcd, ''),
@@ -2730,62 +2738,30 @@ func (c *Connection) ListPanelEventLogs(fromTime, toTime time.Time, includePriva
 			TargetPID:  pid,
 			TargetName: name,
 			TargetFC:   fc,
-			Reason:     message,
-			Extra:      status,
+			Reason:     hideLinkCode(message),
+			Extra:      logDetails{}.with("status", status).String(),
 		})
 	}
 	msgRows.Close()
+	if err := msgRows.Err(); err != nil {
+		return nil, err
+	}
 
+	// Security and network events are rare next to logins and matches. Taking
+	// the newest rows of each type keeps the busy types from hiding the others.
 	eventRows, err := c.pool.Query(c.ctx, `
 		SELECT id, event_type, event_data::text, event_time
-		FROM public.events
-		WHERE event_time >= $1 AND event_time < $2
-		  AND event_type IN (
-		      'profile_created',
-		      'logged_in',
-		      'logged_out',
-		      'received_login_info',
-		      'device_authenticated',
-		      'login_message_delivered',
-		      'reported_bad_packet',
-		      'reported_stall',
-		      'room_player_reported',
-		      'gpcm_returned_error',
-		      'group_created',
-		      'group_deleted',
-		      'group_joined',
-		      'group_left',
-		      'group_host_changed',
-		      'natneg_succeeded',
-		      'natneg_failed',
-		      'profile_kicked',
-		      'profile_forced_room_join',
-		      'matchmaking_room_created',
-		      'matchmaking_room_deleted',
-		      'matchmaking_room_game_end_attempted',
-		      'matchmaking_room_game_end_result',
-		      'matchmaking_room_game_end_fallback',
-		      'profile_link_requested',
-		      'profile_linked',
-		      'profile_unlinked',
-		      'panel_mkw_ranking_deleted',
-		      'panel_mkw_profile_cleared',
-		      'panel_mkw_ghost_downloaded',
-		      'mkw_ghost_downloaded',
-		      'mkw_ghost_uploaded',
-		      'mkw_invalid_ghost_upload',
-		      'disabled_game_added',
-		      'disabled_game_updated',
-		      'disabled_game_removed',
-		      'server_update_scheduled',
-		      'server_update_installing',
-		      'server_updated',
-		      'server_settings_changed',
-		      'server_restart_requested'
-		  )
+		FROM (
+			SELECT id, event_type, event_data, event_time,
+			       row_number() OVER (PARTITION BY event_type ORDER BY event_time DESC, id DESC) AS position
+			FROM public.events
+			WHERE event_time >= $1 AND event_time < $2
+			  AND event_type = ANY($4)
+		) ranked
+		WHERE position <= 1000
 		ORDER BY event_time DESC, id DESC
-		LIMIT $3
-	`, fromTime, toTime, limit)
+		LIMIT $3 * 3
+	`, fromTime, toTime, limit, listedEventTypes())
 	if err != nil {
 		return nil, err
 	}
@@ -2802,6 +2778,9 @@ func (c *Connection) ListPanelEventLogs(fromTime, toTime time.Time, includePriva
 		}
 	}
 	eventRows.Close()
+	if err := eventRows.Err(); err != nil {
+		return nil, err
+	}
 
 	sort.Slice(events, func(i, j int) bool {
 		if events[i].CreatedAt.Equal(events[j].CreatedAt) {
@@ -2810,11 +2789,103 @@ func (c *Connection) ListPanelEventLogs(fromTime, toTime time.Time, includePriva
 		return events[i].CreatedAt.After(events[j].CreatedAt)
 	})
 
-	if len(events) > limit {
-		events = events[:limit]
+	events = trimPanelEventLogs(events, limit)
+	if err := c.nameLoggedPlayers(events); err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+
+// nameLoggedPlayers adds the name and friend code to the entries that only
+// know the profile ID of their player.
+func (c *Connection) nameLoggedPlayers(events []PanelEventLog) error {
+	incomplete := func(event PanelEventLog) bool {
+		return event.TargetPID != 0 && (event.TargetName == "" || event.TargetFC == "")
 	}
 
-	return events, nil
+	seen := map[uint32]bool{}
+	profileIDs := []int64{}
+	for _, event := range events {
+		if incomplete(event) && !seen[event.TargetPID] {
+			seen[event.TargetPID] = true
+			profileIDs = append(profileIDs, int64(event.TargetPID))
+		}
+	}
+	if len(profileIDs) == 0 {
+		return nil
+	}
+
+	rows, err := c.pool.Query(c.ctx, `
+		SELECT profile_id, COALESCE(last_ingamesn, ''), COALESCE(gsbrcd, '')
+		FROM public.users
+		WHERE profile_id = ANY($1)
+	`, profileIDs)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	type player struct{ name, friendCode string }
+	players := make(map[uint32]player, len(profileIDs))
+	for rows.Next() {
+		var pid uint32
+		var name, gsbrcd string
+		if err := rows.Scan(&pid, &name, &gsbrcd); err != nil {
+			return err
+		}
+		known := player{name: name}
+		if len(gsbrcd) >= 4 {
+			known.friendCode = common.CalcFriendCodeString(pid, gsbrcd[:4])
+		}
+		players[pid] = known
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for i := range events {
+		if !incomplete(events[i]) {
+			continue
+		}
+		known := players[events[i].TargetPID]
+		if events[i].TargetName == "" {
+			events[i].TargetName = known.name
+		}
+		if events[i].TargetFC == "" {
+			events[i].TargetFC = known.friendCode
+		}
+	}
+	return nil
+}
+
+// minLogsPerCategory entries of every category survive when the log is cut to
+// its limit, so a busy category cannot push out all entries of a quiet one.
+const minLogsPerCategory = 200
+
+// trimPanelEventLogs cuts logs, sorted from newest to oldest, to about limit.
+func trimPanelEventLogs(events []PanelEventLog, limit int) []PanelEventLog {
+	if len(events) <= limit {
+		return events
+	}
+
+	perCategory := map[string]int{}
+	kept := make([]PanelEventLog, 0, limit)
+	for i, event := range events {
+		perCategory[event.Type]++
+		if i < limit || perCategory[event.Type] <= minLogsPerCategory {
+			kept = append(kept, event)
+		}
+	}
+	return kept
+}
+
+// linkCodePattern matches the code in the message sent to link a profile.
+var linkCodePattern = regexp.MustCompile(`(link code: )\d+`)
+
+// hideLinkCode removes the code from a link message. Whoever knows it can take
+// over the profile, so not even moderators may read it in the activity log.
+func hideLinkCode(message string) string {
+	return linkCodePattern.ReplaceAllString(message, "${1}(hidden)")
 }
 
 func panelMatchPlayersSummary(players []PanelMatchLogPlayer) string {
@@ -2860,357 +2931,7 @@ func panelMatchPlayersSummary(players []PanelMatchLogPlayer) string {
 		summaries = append(summaries, label)
 	}
 
-	return "players: " + strings.Join(summaries, "; ")
-}
-
-func panelEventLogFromDatabaseEvent(id int, eventType string, eventData string, eventTime time.Time) (PanelEventLog, bool) {
-	data := map[string]any{}
-	if eventData != "" {
-		if err := json.Unmarshal([]byte(eventData), &data); err != nil {
-			data["raw"] = eventData
-		}
-	}
-
-	ev := PanelEventLog{
-		ID:        "event-" + strconv.Itoa(id),
-		Type:      "event",
-		Level:     "info",
-		CreatedAt: eventTime,
-		Summary:   strings.ReplaceAll(eventType, "_", " "),
-	}
-	omit := []string{}
-
-	setTargetPID := func(keys ...string) {
-		if pid := panelEventUint32(data, keys...); pid != 0 {
-			ev.TargetPID = pid
-			omit = append(omit, keys...)
-		}
-	}
-	setRoom := func(keys ...string) {
-		if roomID := panelEventString(data, keys...); roomID != "" {
-			ev.RoomID = roomID
-			omit = append(omit, keys...)
-		}
-	}
-	setModerator := func(keys ...string) {
-		if moderator := panelEventString(data, keys...); moderator != "" {
-			ev.Moderator = moderator
-			omit = append(omit, keys...)
-		}
-	}
-	setReason := func(keys ...string) {
-		if reason := panelEventString(data, keys...); reason != "" {
-			ev.Reason = reason
-			omit = append(omit, keys...)
-		}
-	}
-
-	switch eventType {
-	case "profile_created":
-		ev.Type = "session"
-		ev.Level = "success"
-		ev.Summary = "Profile created"
-		setTargetPID("profile_id")
-	case "received_login_info":
-		ev.Type = "session"
-		ev.Summary = "Login information received"
-		ev.TargetName = panelEventString(data, "in_game_name")
-		omit = append(omit, "in_game_name")
-	case "logged_in":
-		ev.Type = "session"
-		ev.Summary = "Logged in"
-		ev.TargetName = panelEventString(data, "in_game_name")
-		omit = append(omit, "in_game_name")
-		setTargetPID("profile_id")
-	case "logged_out":
-		ev.Type = "session"
-		ev.Summary = "Logged out"
-		setTargetPID("profile_id")
-	case "device_authenticated":
-		ev.Type = "session"
-		ev.Summary = "Payload device authenticated"
-		setTargetPID("profile_id")
-	case "login_message_delivered":
-		ev.Type = "message"
-		ev.Summary = "Login message delivered"
-		setTargetPID("profile_id")
-		setModerator("moderator")
-	case "reported_bad_packet":
-		ev.Type = "security"
-		ev.Level = "danger"
-		ev.Summary = "Potential cheating: bad packet reported"
-		if suspect := panelEventString(data, "sender_id"); suspect != "" {
-			ev.Summary += " against PID " + suspect
-		}
-		setTargetPID("sender_id")
-	case "reported_stall":
-		ev.Type = "security"
-		ev.Level = "warn"
-		ev.Summary = "Potential cheating: room stall reported"
-		if suspect := panelEventString(data, "stalling_id"); suspect != "" {
-			ev.Summary += " against PID " + suspect
-		}
-		setTargetPID("stalling_id")
-	case "room_player_reported":
-		ev.Type = "security"
-		ev.Level = "warn"
-		ev.Summary = "Room player reported"
-		setTargetPID("profile_id")
-		setRoom("room_id")
-		setReason("reason")
-		setModerator("account")
-	case "gpcm_returned_error":
-		ev.Type = "error"
-		ev.Level = "warn"
-		if panelEventString(data, "fatal") == "true" {
-			ev.Level = "danger"
-		}
-		code := panelEventString(data, "dwc_error_code")
-		if code == "" || code == "0" {
-			code = panelEventString(data, "error_code")
-		}
-		ev.Summary = "GPCM error returned"
-		if code != "" {
-			ev.Summary += ": " + code
-		}
-		setTargetPID("profile_id")
-		setReason("error_string")
-	case "group_created":
-		ev.Type = "match"
-		ev.Summary = "Match group created"
-		setRoom("group_name")
-		setTargetPID("host_id")
-	case "group_deleted":
-		ev.Type = "match"
-		ev.Summary = "Match group deleted"
-		setRoom("group_name")
-		setReason("reason")
-	case "group_joined":
-		ev.Type = "match"
-		ev.Summary = "Player joined match group"
-		setRoom("group_name")
-		setTargetPID("profile_id")
-	case "group_left":
-		ev.Type = "match"
-		ev.Summary = "Player left match group"
-		setRoom("group_name")
-		setTargetPID("profile_id")
-	case "group_host_changed":
-		ev.Type = "match"
-		ev.Summary = "Match host changed"
-		setRoom("group_name")
-		setTargetPID("new_host_id")
-	case "natneg_succeeded":
-		ev.Type = "network"
-		ev.Summary = "NAT negotiation succeeded"
-		setRoom("group_name")
-	case "natneg_failed":
-		ev.Type = "network"
-		ev.Level = "warn"
-		ev.Summary = "NAT negotiation failed"
-		setRoom("group_name")
-	case "profile_kicked":
-		ev.Type = "kick"
-		ev.Level = "warn"
-		ev.Summary = "Profile kicked"
-		setTargetPID("profile_id")
-		setModerator("moderator")
-		setReason("reason")
-	case "profile_forced_room_join":
-		ev.Type = "panel"
-		ev.Level = "warn"
-		ev.Summary = "Forced room join queued"
-		setTargetPID("profile_id")
-		setRoom("room_id")
-		setModerator("moderator")
-	case "matchmaking_room_created":
-		ev.Type = "panel"
-		ev.Summary = "Matchmaking room created"
-		setTargetPID("profile_id")
-		setRoom("room_id")
-		setModerator("moderator")
-	case "matchmaking_room_deleted":
-		ev.Type = "panel"
-		ev.Level = "warn"
-		ev.Summary = "Matchmaking room deleted"
-		setRoom("room_id")
-		setModerator("moderator")
-	case "matchmaking_room_game_end_attempted":
-		ev.Type = "panel"
-		ev.Level = "warn"
-		ev.Summary = "Started game end attempted"
-		setRoom("room_id")
-		setModerator("moderator")
-	case "matchmaking_room_game_end_result":
-		ev.Type = "panel"
-		ev.Summary = "Race end result: " + panelEventString(data, "result")
-		if panelEventString(data, "result") == "finished" {
-			ev.Level = "success"
-		}
-		setTargetPID("profile_id")
-		setRoom("room_id")
-	case "matchmaking_room_game_end_fallback":
-		ev.Type = "panel"
-		ev.Level = "warn"
-		ev.Summary = "Race end not confirmed, peer links closed"
-		setRoom("room_id")
-	case "profile_link_requested":
-		ev.Type = "panel"
-		ev.Summary = "Profile link code requested"
-		setTargetPID("profile_id")
-		setModerator("account")
-	case "profile_linked":
-		ev.Type = "panel"
-		ev.Level = "success"
-		ev.Summary = "Panel account linked to profile"
-		setTargetPID("profile_id")
-		setModerator("account")
-	case "profile_unlinked":
-		ev.Type = "panel"
-		ev.Level = "warn"
-		ev.Summary = "Panel account unlinked from profile"
-		setTargetPID("profile_id")
-		setModerator("account")
-	case "panel_mkw_ranking_deleted":
-		ev.Type = "ghost"
-		ev.Level = "warn"
-		ev.Summary = "Mario Kart Wii ranking deleted"
-		setModerator("moderator")
-	case "panel_mkw_profile_cleared":
-		ev.Type = "ghost"
-		ev.Level = "danger"
-		ev.Summary = "Mario Kart Wii profile rankings cleared"
-		setTargetPID("profile_id")
-		setModerator("moderator")
-	case "panel_mkw_ghost_downloaded":
-		ev.Type = "ghost"
-		ev.Summary = "Moderator downloaded Mario Kart Wii ghost"
-		setTargetPID("profile_id")
-		setModerator("moderator")
-	case "mkw_ghost_downloaded":
-		ev.Type = "ghost"
-		ev.Summary = "Mario Kart Wii ghost downloaded by game client"
-		setTargetPID("profile_id")
-	case "mkw_ghost_uploaded":
-		ev.Type = "ghost"
-		ev.Level = "success"
-		ev.Summary = "Mario Kart Wii ghost uploaded"
-		setTargetPID("profile_id")
-	case "disabled_game_added":
-		ev.Type = "panel"
-		ev.Level = "warn"
-		ev.Summary = "Game disabled"
-		setModerator("moderator")
-	case "disabled_game_updated":
-		ev.Type = "panel"
-		ev.Summary = "Disabled game updated"
-		setModerator("moderator")
-	case "disabled_game_removed":
-		ev.Type = "panel"
-		ev.Level = "success"
-		ev.Summary = "Game re-enabled"
-		setModerator("moderator")
-	case "server_update_scheduled":
-		ev.Type = "panel"
-		ev.Summary = "Server update scheduled"
-		setModerator("moderator")
-	case "server_update_installing":
-		ev.Type = "panel"
-		ev.Level = "warn"
-		ev.Summary = "Installing server update, restarting"
-	case "server_settings_changed":
-		ev.Type = "panel"
-		ev.Summary = "Server settings changed"
-		setModerator("moderator")
-	case "server_restart_requested":
-		ev.Type = "panel"
-		ev.Level = "warn"
-		ev.Summary = "Server restart requested"
-		setModerator("moderator")
-	case "server_updated":
-		ev.Type = "panel"
-		ev.Level = "success"
-		ev.Summary = "Server updated"
-	case "mkw_invalid_ghost_upload":
-		ev.Type = "security"
-		ev.Level = "danger"
-		ev.Summary = "Potential cheating: invalid Mario Kart Wii ghost upload"
-		setTargetPID("profile_id")
-	}
-
-	ev.Extra = panelEventExtra(data, omit...)
-	return ev, true
-}
-
-func panelEventString(data map[string]any, keys ...string) string {
-	for _, key := range keys {
-		value, ok := data[key]
-		if !ok || value == nil {
-			continue
-		}
-		switch v := value.(type) {
-		case string:
-			return strings.TrimSpace(v)
-		case bool:
-			return strconv.FormatBool(v)
-		case float64:
-			return strconv.FormatFloat(v, 'f', -1, 64)
-		case json.Number:
-			return v.String()
-		default:
-			encoded, err := json.Marshal(v)
-			if err != nil {
-				continue
-			}
-			return string(encoded)
-		}
-	}
-
-	return ""
-}
-
-func panelEventUint32(data map[string]any, keys ...string) uint32 {
-	for _, key := range keys {
-		value := panelEventString(data, key)
-		if value == "" {
-			continue
-		}
-		parsed, err := strconv.ParseUint(value, 10, 32)
-		if err == nil {
-			return uint32(parsed)
-		}
-	}
-
-	return 0
-}
-
-func panelEventExtra(data map[string]any, omitted ...string) string {
-	if len(data) == 0 {
-		return ""
-	}
-
-	omit := map[string]bool{}
-	for _, key := range omitted {
-		omit[key] = true
-	}
-
-	keys := make([]string, 0, len(data))
-	for key := range data {
-		if !omit[key] {
-			keys = append(keys, key)
-		}
-	}
-	sort.Strings(keys)
-
-	parts := []string{}
-	for _, key := range keys {
-		value := panelEventString(data, key)
-		if value != "" {
-			parts = append(parts, key+"="+value)
-		}
-	}
-
-	return strings.Join(parts, " | ")
+	return strings.Join(summaries, "; ")
 }
 
 func (c *Connection) RecordBanHistory(profileID uint32, tos bool, issuedAt time.Time, expiresAt *time.Time, reason string, reasonHidden string, moderator string, inGameName string) error {
@@ -3322,24 +3043,43 @@ type ConsoleProfileRow struct {
 	OpenHost   bool   `json:"open_host"`
 }
 
-// EnsureConsoleByDeviceID inserts a row for the given NG device ID if one
-// does not exist and returns the console row id. Device id 0 is treated as
-// "no console" and returns (0, false, nil).
-func (c *Connection) EnsureConsoleByDeviceID(deviceID uint32) (int, bool, error) {
-	if deviceID == 0 {
-		return 0, false, nil
+// sharedConsoleBase makes the device ID of a console that belongs to a single
+// profile. Real device IDs have 32 bits, so the two never collide.
+const sharedConsoleBase = int64(1) << 33
+
+// uniqueDeviceIDs returns the device IDs that identify one console.
+func uniqueDeviceIDs(deviceIDs []uint32) []uint32 {
+	unique := make([]uint32, 0, len(deviceIDs))
+	for _, id := range deviceIDs {
+		if id != 0 && !common.IsSharedDeviceID(id) {
+			unique = append(unique, id)
+		}
 	}
+	return unique
+}
+
+// ensureConsoleForDevices returns the console of a profile, or 0 if none of
+// its devices is known. Players with shared keys, such as the default ones of
+// Dolphin, get a console of their own: treating the shared ID as one console
+// would ban all of them together and let whoever links it control everybody.
+func (c *Connection) ensureConsoleForDevices(profileID uint32, deviceIDs []uint32) (int, error) {
+	key := int64(0)
+	if unique := uniqueDeviceIDs(deviceIDs); len(unique) > 0 {
+		key = int64(unique[0])
+	} else if slices.ContainsFunc(deviceIDs, common.IsSharedDeviceID) {
+		key = sharedConsoleBase + int64(profileID)
+	} else {
+		return 0, nil
+	}
+
 	var id int
 	err := c.pool.QueryRow(c.ctx, `
 		INSERT INTO public.consoles (ng_device_id)
 		VALUES ($1)
 		ON CONFLICT (ng_device_id) DO UPDATE SET ng_device_id = EXCLUDED.ng_device_id
 		RETURNING id
-	`, int64(deviceID)).Scan(&id)
-	if err != nil {
-		return 0, false, err
-	}
-	return id, true, nil
+	`, key).Scan(&id)
+	return id, err
 }
 
 // AttachUserToConsole sets users.console_id when not already set. Best-effort.
@@ -3418,31 +3158,29 @@ func (c *Connection) ResolveConsoleForProfile(profileID uint32) (int, error) {
 		return 0, err
 	}
 
-	for _, d := range devices {
-		if d == 0 {
-			continue
-		}
-		consoleID, ok, err := c.EnsureConsoleByDeviceID(d)
-		if err != nil {
-			return 0, err
-		}
-		if !ok {
-			continue
-		}
-		_ = c.AttachUserToConsole(profileID, consoleID)
-		return consoleID, nil
+	consoleID, err := c.ensureConsoleForDevices(profileID, devices)
+	if err != nil || consoleID == 0 {
+		return 0, err
 	}
-
-	return 0, nil
+	return consoleID, c.AttachUserToConsole(profileID, consoleID)
 }
 
+// BanConsole bans a console and every profile on it. A ban that is still running
+// is replaced: it ends now in the history.
 func (c *Connection) BanConsole(consoleID int, profileID uint32, tos bool, expiresAt *time.Time, reason string, reasonHidden string, moderator string, inGameName string) error {
 	issuedAt := time.Now().UTC()
 	var expiresValue any
 	if expiresAt != nil {
 		expiresValue = *expiresAt
 	}
-	_, err := c.pool.Exec(c.ctx, `
+
+	tx, err := c.pool.Begin(c.ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(c.ctx) }()
+
+	_, err = tx.Exec(c.ctx, `
 		UPDATE public.consoles
 		SET has_ban = true,
 		    ban_tos = $2,
@@ -3462,7 +3200,7 @@ func (c *Connection) BanConsole(consoleID int, profileID uint32, tos bool, expir
 
 	// Mirror to every user attached to this console so legacy SearchUserBan and
 	// existing UI keep showing the ban while we migrate code paths.
-	_, err = c.pool.Exec(c.ctx, `
+	_, err = tx.Exec(c.ctx, `
 		UPDATE public.users
 		SET has_ban = true,
 		    ban_issued = $2,
@@ -3479,7 +3217,15 @@ func (c *Connection) BanConsole(consoleID int, profileID uint32, tos bool, expir
 		return err
 	}
 
-	_, err = c.pool.Exec(c.ctx, `
+	_, err = tx.Exec(c.ctx, `
+		UPDATE public.panel_ban_history h
+		SET expires = $2
+		WHERE `+runningConsoleBans, consoleID, issuedAt)
+	if err != nil {
+		return err
+	}
+
+	_, err = tx.Exec(c.ctx, `
 		INSERT INTO public.panel_ban_history
 			(profile_id, console_id, ng_device_id, gsbrcd, ingame_name, reason, reason_hidden, moderator, tos, issued, expires)
 		SELECT
@@ -3498,16 +3244,36 @@ func (c *Connection) BanConsole(consoleID int, profileID uint32, tos bool, expir
 		LEFT JOIN public.users u ON u.profile_id = NULLIF($2, 0)
 		WHERE c.id = $1
 	`, consoleID, int64(profileID), reason, reasonHidden, moderator, tos, issuedAt, strings.TrimSpace(inGameName), expiresValue)
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit(c.ctx)
 }
+
+// runningConsoleBans selects the entries h of the ban history that are still
+// running at $2 for the console $1: its own bans, and those of its profiles from
+// before the server knew their console.
+const runningConsoleBans = `
+		h.revoked IS NULL
+		  AND (h.expires IS NULL OR h.expires > $2)
+		  AND (
+		       h.console_id = $1
+		    OR (h.console_id IS NULL AND h.profile_id IN (SELECT profile_id FROM public.users WHERE console_id = $1))
+		  )`
 
 func (c *Connection) UnbanConsole(consoleID int) (bool, error) {
 	if !common.GetConfig().KeepRevokedBans {
 		return c.deleteConsoleBan(consoleID)
 	}
 
+	tx, err := c.pool.Begin(c.ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(c.ctx) }()
+
 	revokedAt := time.Now().UTC()
-	tag, err := c.pool.Exec(c.ctx, `
+	tag, err := tx.Exec(c.ctx, `
 		UPDATE public.consoles
 		SET has_ban = false,
 		    ban_revoked = $2
@@ -3521,7 +3287,7 @@ func (c *Connection) UnbanConsole(consoleID int) (bool, error) {
 		return false, nil
 	}
 
-	_, err = c.pool.Exec(c.ctx, `
+	_, err = tx.Exec(c.ctx, `
 		UPDATE public.users
 		SET has_ban = false,
 		    ban_revoked = $2
@@ -3532,19 +3298,14 @@ func (c *Connection) UnbanConsole(consoleID int) (bool, error) {
 		return false, err
 	}
 
-	_, err = c.pool.Exec(c.ctx, `
-		UPDATE public.panel_ban_history
+	_, err = tx.Exec(c.ctx, `
+		UPDATE public.panel_ban_history h
 		SET revoked = $2
-		WHERE id = (
-			SELECT id FROM public.panel_ban_history
-			WHERE console_id = $1
-			  AND revoked IS NULL
-			  AND (expires IS NULL OR expires > $2)
-			ORDER BY issued DESC, id DESC
-			LIMIT 1
-		)
-	`, consoleID, revokedAt)
-	return true, err
+		WHERE `+runningConsoleBans, consoleID, revokedAt)
+	if err != nil {
+		return false, err
+	}
+	return true, tx.Commit(c.ctx)
 }
 
 // deleteConsoleBan lifts a console ban without keeping it as revoked: the ban
@@ -3583,16 +3344,8 @@ func (c *Connection) deleteConsoleBan(consoleID int) (bool, error) {
 	}
 
 	if _, err := tx.Exec(c.ctx, `
-		DELETE FROM public.panel_ban_history
-		WHERE id = (
-			SELECT id FROM public.panel_ban_history
-			WHERE console_id = $1
-			  AND revoked IS NULL
-			  AND (expires IS NULL OR expires > CURRENT_TIMESTAMP)
-			ORDER BY issued DESC, id DESC
-			LIMIT 1
-		)
-	`, consoleID); err != nil {
+		DELETE FROM public.panel_ban_history h
+		WHERE `+runningConsoleBans, consoleID, time.Now().UTC()); err != nil {
 		return false, err
 	}
 

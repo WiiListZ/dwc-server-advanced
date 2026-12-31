@@ -99,7 +99,9 @@ func handleNintendoRacingServiceRequest(w http.ResponseWriter, r *http.Request) 
 
 	requestBody, err := io.ReadAll(r.Body)
 	if err != nil {
-		panic(err)
+		logging.Error(moduleName, "Failed to read the request:", err)
+		writeErrorResponse(raceServiceResultParseError, w)
+		return
 	}
 
 	soapAction := soapActionHeader[slashIndex+1 : slashIndex+1+quotationMarkIndex]
@@ -152,13 +154,14 @@ func handleGetTopTenRankingsRequest(moduleName string, responseWriter http.Respo
 		return
 	}
 
-	numberOfRankings := len(topTenRankings)
-	data := make([]rankingsResponseData, 0, numberOfRankings)
+	data := make([]rankingsResponseData, 0, len(topTenRankings))
 	for i, topTenRanking := range topTenRankings {
 		// Filter player info just in case
 		playerInfo, err := base64.StdEncoding.DecodeString(topTenRanking.PlayerInfo)
-		if err != nil {
-			panic(err)
+		if err != nil || len(playerInfo) < common.RawMiiSize {
+			// One broken row must not hide the whole leaderboard
+			logging.Error(moduleName, "Invalid player info in the ranking of profile", aurora.Cyan(topTenRanking.PID))
+			continue
 		}
 		miiData := common.RawMiiFromBytes(playerInfo).ClearMiiInfo().Data
 		playerInfo = append(miiData[:], playerInfo[len(miiData):]...)
@@ -178,7 +181,7 @@ func handleGetTopTenRankingsRequest(moduleName string, responseWriter http.Respo
 	}
 
 	dataArray := rankingsResponseDataArray{
-		NumRecords: numberOfRankings,
+		NumRecords: len(data),
 		Data:       data,
 	}
 
@@ -215,6 +218,6 @@ func writeResponse(responseWriter http.ResponseWriter, rankingDataResponse ranki
 	responseWriter.Header().Set("Content-Length", strconv.Itoa(len(responseBody)))
 	responseWriter.Header().Set("Content-Type", "text/xml")
 	if _, err := responseWriter.Write(responseBody); err != nil {
-		logging.Error("Failed to write response:", err)
+		logging.Error("RACE:RacingService", "Failed to write response:", err)
 	}
 }

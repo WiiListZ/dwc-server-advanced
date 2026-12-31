@@ -334,13 +334,14 @@ func RunSetup(opts SetupOptions) error {
 	})
 
 	page := renderSetupPage()
+	// The wizard also waits for the server on its final port.
+	policy := contentSecurityPolicy(page, "'self' http: https:")
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			writePanelError(w, http.StatusServiceUnavailable, "the server is waiting for its first-run setup")
 			return
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
+		setHTMLHeaders(w, policy)
 		_, _ = io.WriteString(w, page)
 	})
 
@@ -354,11 +355,8 @@ func RunSetup(opts SetupOptions) error {
 }
 
 func validateOwner(owner panelCredentialsRequest) string {
-	if owner.Username == "" || len(owner.Username) > 64 {
-		return "owner username required (at most 64 characters)"
-	}
-	if len(owner.Password) < 8 {
-		return "owner password must be at least 8 characters"
+	if problem := newAccountProblem(owner.Username, owner.Password); problem != "" {
+		return "owner account: " + problem
 	}
 	return ""
 }
@@ -382,7 +380,7 @@ func localAddresses() []string {
 		return out
 	}
 	for _, a := range addrs {
-		if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.To4() != nil {
+		if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.To4() != nil && !ipnet.IP.IsLinkLocalUnicast() {
 			out = append(out, ipnet.IP.String())
 		}
 	}

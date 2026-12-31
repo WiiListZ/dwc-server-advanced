@@ -2,6 +2,7 @@ package api
 
 import (
 	"dwc-server-advanced/common"
+	"dwc-server-advanced/database"
 	"dwc-server-advanced/logging"
 	"fmt"
 	"net"
@@ -146,7 +147,7 @@ func settingsFromConfig(c common.Config) serverSettings {
 
 var (
 	repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
-	deviceIDModes     = []string{"never", "SameIPAddress", "always"}
+	deviceIDModes     = []string{common.DeviceIDModeStrict, common.DeviceIDModeSameIPAddress, common.DeviceIDModeAlways}
 	logOutputs        = []string{"None", "StdOut", "StdOutAndFile"}
 )
 
@@ -170,7 +171,13 @@ func applySettings(base common.Config, s serverSettings) (common.Config, error) 
 	c.NASPort = trim(s.NASPort)
 	c.NASPortHTTPS = trim(s.NASPortHTTPS)
 	c.PayloadServerAddress = trim(s.PayloadServerAddress)
-	for name, port := range map[string]string{"NAS port": c.NASPort, "NAS HTTPS port": c.NASPortHTTPS} {
+	ports := map[string]string{"NAS port": c.NASPort}
+	// The form hides the HTTPS port while HTTPS is off, so an empty one is no
+	// reason to refuse the other settings.
+	if s.EnableHTTPS || c.NASPortHTTPS != "" {
+		ports["NAS HTTPS port"] = c.NASPortHTTPS
+	}
+	for name, port := range ports {
 		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
 			return c, fmt.Errorf("%s must be a number between 1 and 65535", name)
 		}
@@ -296,6 +303,8 @@ func restartRequired(before, after common.Config) bool {
 	if len(before.EventReporting.Webhooks) == 0 && len(after.EventReporting.Webhooks) == 0 {
 		before.EventReporting.Webhooks, after.EventReporting.Webhooks = nil, nil
 	}
+	// Webhooks are registered at startup, the database switch is read live.
+	before.EventReporting.LogToDatabase = after.EventReporting.LogToDatabase
 	b, a := reflect.ValueOf(before), reflect.ValueOf(after)
 	for i := 0; i < b.NumField(); i++ {
 		name := b.Type().Field(i).Name
@@ -330,7 +339,11 @@ func HandlePanelServerSettings(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodGet:
-		writePanelJSON(w, http.StatusOK, map[string]any{"settings": settingsFromConfig(common.GetConfig()), "path": common.ConfigFilePath()})
+		writePanelJSON(w, http.StatusOK, map[string]any{
+			"settings":    settingsFromConfig(common.GetConfig()),
+			"path":        common.ConfigFilePath(),
+			"event_types": database.EventTypes(),
+		})
 
 	case http.MethodPut:
 		req := serverSettings{}

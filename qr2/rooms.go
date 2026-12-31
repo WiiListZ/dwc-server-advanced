@@ -20,6 +20,9 @@ type RoomInfo struct {
 	Players       map[string]PlayerInfo `json:"players"`
 	RaceInfo      *RaceInfo             `json:"race,omitempty"`
 	RaceEnd       *MKWRaceEndStatus     `json:"race_end,omitempty"`
+	// RaceEndSupport is "ready" when End race can be used, and "no_payload" when
+	// no player of a Mario Kart Wii room can receive the command.
+	RaceEndSupport string `json:"race_end_support,omitempty"`
 }
 
 func GetRooms(sorted bool) []RoomInfo {
@@ -56,6 +59,7 @@ func GetRooms(sorted bool) []RoomInfo {
 		}
 
 		room.RaceEnd = mkwRaceEndStatusLocked(group)
+		room.RaceEndSupport = mkwRaceEndSupportLocked(group)
 
 		for session := range group.players {
 			if !session.Authenticated || session.LastKeepAlive < currentTime-60 {
@@ -171,22 +175,24 @@ func playerInfoFromSession(session *Session, group *Group) PlayerInfo {
 	}
 
 	if group != nil {
+		// One digit per other player, in the order they joined
+		joinIndexes := []int{}
 		for other := range group.players {
 			if other == session {
 				continue
 			}
-
-			joinIndex := other.Data["+joinindex"]
-			if joinIndex == "" {
-				continue
+			if joinIndex, err := strconv.Atoi(other.Data["+joinindex"]); err == nil {
+				joinIndexes = append(joinIndexes, joinIndex)
 			}
+		}
+		sort.Ints(joinIndexes)
 
-			if session.Data["+conn_"+joinIndex] == "" {
-				player.ConnMap += "0"
-				continue
+		for _, joinIndex := range joinIndexes {
+			state := session.Data["+conn_"+strconv.Itoa(joinIndex)]
+			if state == "" {
+				state = "0"
 			}
-
-			player.ConnMap += session.Data["+conn_"+joinIndex]
+			player.ConnMap += state
 		}
 	}
 

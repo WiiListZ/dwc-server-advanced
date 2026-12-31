@@ -15,13 +15,27 @@ type Connection struct {
 	ctx  context.Context
 }
 
+func poolConfig(config common.Config) (*pgxpool.Config, error) {
+	dbString := fmt.Sprintf("postgres://%s:%s@%s/%s",
+		url.PathEscape(config.Username), url.PathEscape(config.Password), config.DatabaseAddress, url.PathEscape(config.DatabaseName))
+	dbConf, err := pgxpool.ParseConfig(dbString)
+	if err != nil {
+		return nil, err
+	}
+
+	// The server writes UTC into columns without a time zone and compares them
+	// with CURRENT_TIMESTAMP, which follows the time zone of the session. A
+	// database set to local time would end bans and logins hours off.
+	dbConf.ConnConfig.RuntimeParams["timezone"] = "UTC"
+	return dbConf, nil
+}
+
 func Start(config common.Config) Connection {
 	conn := Connection{
 		ctx: context.Background(),
 	}
 
-	dbString := fmt.Sprintf("postgres://%s:%s@%s/%s", config.Username, config.Password, config.DatabaseAddress, config.DatabaseName)
-	dbConf, err := pgxpool.ParseConfig(dbString)
+	dbConf, err := poolConfig(config)
 	if err != nil {
 		panic(err)
 	}
@@ -46,9 +60,7 @@ func TryConnect(config common.Config, timeout time.Duration) (Connection, error)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	dbString := fmt.Sprintf("postgres://%s:%s@%s/%s",
-		url.PathEscape(config.Username), url.PathEscape(config.Password), config.DatabaseAddress, url.PathEscape(config.DatabaseName))
-	dbConf, err := pgxpool.ParseConfig(dbString)
+	dbConf, err := poolConfig(config)
 	if err != nil {
 		return Connection{}, err
 	}
@@ -80,6 +92,11 @@ func (c *Connection) ApplySchema(schema string) error {
 	}
 	defer conn.Release()
 	// Simple protocol so the whole multi-statement file runs in one call.
-	_, err = conn.Conn().PgConn().Exec(c.ctx, schema).ReadAll()
+	if _, err = conn.Conn().PgConn().Exec(c.ctx, schema).ReadAll(); err != nil {
+		return err
+	}
+	// schema.sql empties the search path and changes other session settings. The
+	// connection goes back to the pool, so they must not stay.
+	_, err = conn.Exec(c.ctx, `RESET ALL`)
 	return err
 }

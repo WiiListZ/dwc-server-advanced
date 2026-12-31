@@ -1,15 +1,16 @@
-import { ExternalLink, ImageUp, Trash2 } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { Upload } from "lucide-react"
+import { useEffect, useState } from "react"
 import { toast } from "sonner"
 
-import { profileHref, UserAvatar } from "@/components/user-avatar"
+import { FormSection } from "@/components/form-section"
 import { Button } from "@/components/ui/button"
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
+import { Checkbox } from "@/components/ui/checkbox"
+import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field"
+import { FileUpload, FileUploadDropzone, FileUploadTrigger } from "@/components/ui/file-upload"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Spinner } from "@/components/ui/spinner"
-import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
+import { profileHref, UserAvatar } from "@/components/user-avatar"
 import { ApiError, api, errorMessage, type MyProfile } from "@/lib/api"
 
 const BIO_MAX = 300
@@ -28,13 +29,12 @@ async function uploadAvatar(file: File): Promise<MyProfile> {
 }
 
 /** Public profile settings: avatar, bio and stats visibility. */
-export function PublicProfileCard({ onAvatarChange }: { onAvatarChange: (url?: string) => void }) {
+export function PublicProfileForm({ onAvatarChange }: { onAvatarChange: (url?: string) => void }) {
   const [profile, setProfile] = useState<MyProfile | null>(null)
   const [bio, setBio] = useState("")
   const [showStats, setShowStats] = useState(true)
   const [saving, setSaving] = useState(false)
   const [uploading, setUploading] = useState(false)
-  const fileInput = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     api<MyProfile>("/api/panel/my/profile")
@@ -53,10 +53,6 @@ export function PublicProfileCard({ onAvatarChange }: { onAvatarChange: (url?: s
 
   async function pickAvatar(file?: File) {
     if (!file) return
-    if (file.size > AVATAR_MAX_BYTES) {
-      toast.error("Image must be 2 MB or smaller")
-      return
-    }
     setUploading(true)
     try {
       applied(await uploadAvatar(file))
@@ -65,7 +61,6 @@ export function PublicProfileCard({ onAvatarChange }: { onAvatarChange: (url?: s
       toast.error(errorMessage(error))
     } finally {
       setUploading(false)
-      if (fileInput.current) fileInput.current.value = ""
     }
   }
 
@@ -104,70 +99,79 @@ export function PublicProfileCard({ onAvatarChange }: { onAvatarChange: (url?: s
   const dirty = bio !== profile.bio || showStats !== profile.show_stats
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Public profile</CardTitle>
-        <CardDescription>What everyone sees at {profileHref(profile.username)}.</CardDescription>
-        <CardAction>
-          <Button asChild variant="outline" size="sm">
-            <a href={profileHref(profile.username)}>
-              <ExternalLink data-icon="inline-start" /> View
-            </a>
-          </Button>
-        </CardAction>
-      </CardHeader>
-      <CardContent>
-        <form onSubmit={save}>
-          <FieldGroup>
-            <Field>
-              <FieldLabel>Avatar</FieldLabel>
-              <div className="flex flex-wrap items-center gap-4">
-                <UserAvatar name={profile.username} src={profile.avatar_url} className="size-16" fallbackClassName="text-lg" />
-                <div className="flex flex-wrap gap-2">
-                  <input
-                    ref={fileInput}
-                    type="file"
-                    accept="image/png,image/jpeg,image/gif"
-                    className="hidden"
-                    onChange={(e) => void pickAvatar(e.target.files?.[0])}
-                  />
-                  <Button type="button" variant="outline" size="sm" disabled={uploading} onClick={() => fileInput.current?.click()}>
-                    {uploading ? <Spinner data-icon="inline-start" /> : <ImageUp data-icon="inline-start" />} Upload image
-                  </Button>
-                  {profile.avatar_url && (
-                    <Button type="button" variant="ghost" size="sm" disabled={uploading} onClick={() => void removeAvatar()}>
-                      <Trash2 data-icon="inline-start" /> Remove
-                    </Button>
-                  )}
-                </div>
-              </div>
-              <FieldDescription>PNG, JPEG or GIF up to 2 MB. It is cropped to a square and resized to 256×256.</FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="profile-bio">Bio</FieldLabel>
-              <Textarea id="profile-bio" value={bio} maxLength={BIO_MAX} rows={4} placeholder="Tell other players about yourself" onChange={(e) => setBio(e.target.value)} />
-              <FieldDescription className="flex justify-between">
-                <span>Plain text, shown on your profile.</span>
-                <span className="tabular-nums">
-                  {[...bio].length}/{BIO_MAX}
-                </span>
-              </FieldDescription>
-            </Field>
-            <Field orientation="horizontal" className="justify-between">
-              <FieldContent>
-                <FieldLabel htmlFor="profile-stats">Show my stats</FieldLabel>
-                <FieldDescription>Matches, ratings, time trials, games and friend codes. Your online status is always shown.</FieldDescription>
-              </FieldContent>
-              <Switch id="profile-stats" checked={showStats} onCheckedChange={setShowStats} />
-            </Field>
-            <div className="flex justify-end">
-              <Button type="submit" disabled={!dirty || saving}>
-                {saving && <Spinner data-icon="inline-start" />} Save profile
-              </Button>
+    <FormSection
+      title="Public profile"
+      description={
+        <>
+          What everyone sees at{" "}
+          <a href={profileHref(profile.username)} className="text-foreground underline underline-offset-4">
+            {profileHref(profile.username)}
+          </a>
+          .
+        </>
+      }
+    >
+      <form onSubmit={save}>
+        <FieldGroup>
+          <Field>
+            <FieldTitle>Avatar</FieldTitle>
+            <div className="flex flex-wrap items-center gap-4">
+              <UserAvatar name={profile.username} src={profile.avatar_url} className="size-16" fallbackClassName="text-xl" />
+              {/* Never keeps files: a picked image is sent at once. */}
+              <FileUpload
+                className="min-w-0 flex-1"
+                aria-label="Avatar"
+                accept="image/png,image/jpeg,image/gif"
+                maxSize={AVATAR_MAX_BYTES}
+                value={[]}
+                disabled={uploading}
+                onAccept={(files) => void pickAvatar(files[0])}
+                onFileReject={(_, message) => toast.error(message)}
+              >
+                <FileUploadDropzone className="flex-row flex-wrap justify-center gap-x-3 gap-y-2 rounded-md border-input px-6 py-5">
+                  {uploading ? <Spinner className="size-6" /> : <Upload className="size-6 text-muted-foreground max-sm:hidden" aria-hidden />}
+                  <p className="text-sm">
+                    <span className="max-sm:hidden">Drag and drop or </span>
+                    <FileUploadTrigger className="rounded-sm font-medium underline-offset-4 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring">
+                      <span className="max-sm:hidden">choose file</span>
+                      <span className="sm:hidden">Choose file</span>
+                    </FileUploadTrigger>{" "}
+                    to upload
+                  </p>
+                </FileUploadDropzone>
+              </FileUpload>
+              {profile.avatar_url && (
+                <Button type="button" variant="outline" disabled={uploading} onClick={() => void removeAvatar()}>
+                  Remove avatar
+                </Button>
+              )}
             </div>
-          </FieldGroup>
-        </form>
-      </CardContent>
-    </Card>
+            <FieldDescription>PNG, JPEG or GIF up to 2 MB, cropped to a square.</FieldDescription>
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="profile-bio">Bio</FieldLabel>
+            <Textarea id="profile-bio" value={bio} maxLength={BIO_MAX} rows={4} placeholder="Tell other players about yourself" onChange={(e) => setBio(e.target.value)} />
+            <FieldDescription className="flex justify-between">
+              <span>Plain text, shown on your profile.</span>
+              <span className="tabular-nums">
+                {[...bio].length}/{BIO_MAX}
+              </span>
+            </FieldDescription>
+          </Field>
+          <Field orientation="horizontal">
+            <Checkbox id="profile-stats" checked={showStats} onCheckedChange={(on) => setShowStats(on === true)} />
+            <FieldContent>
+              <FieldLabel htmlFor="profile-stats">Show my stats</FieldLabel>
+              <FieldDescription>Matches, ratings, time trials, games and friend codes. Your online status is always shown.</FieldDescription>
+            </FieldContent>
+          </Field>
+          <div className="flex justify-end">
+            <Button type="submit" disabled={!dirty || saving}>
+              {saving && <Spinner />} Save profile
+            </Button>
+          </div>
+        </FieldGroup>
+      </form>
+    </FormSection>
   )
 }

@@ -2,7 +2,6 @@ package common
 
 import (
 	"errors"
-	"fmt"
 	"strconv"
 	"strings"
 )
@@ -55,7 +54,9 @@ func parseGameSpyMessage(msg string, gameStats bool) ([]GameSpyCommand, error) {
 					return nil, err
 				}
 
-				if len(msg) < dataLength+1 {
+				// One more byte must follow the data. The comparison is written
+				// this way so a huge length cannot overflow.
+				if dataLength < 0 || dataLength >= len(msg) {
 					return nil, ErrInvalidGameSpyCommand
 				}
 
@@ -100,21 +101,31 @@ func ParseGameStatsMessage(msg string) ([]GameSpyCommand, error) {
 }
 
 func CreateGameSpyMessage(command GameSpyCommand) string {
-	query := ""
-	endQuery := ""
-	for k, v := range command.OtherValues {
-		if command.Command == "getpdr" && k == "data" {
-			endQuery += fmt.Sprintf(`\%s\%s`, k, v)
-		} else {
-			query += fmt.Sprintf(`\%s\%s`, k, v)
-		}
+	var query strings.Builder
+	writePair := func(key, value string) {
+		query.WriteByte('\\')
+		query.WriteString(key)
+		query.WriteByte('\\')
+		query.WriteString(value)
 	}
-
-	query += endQuery
 
 	if command.Command != "" {
-		query = fmt.Sprintf(`\%s\%s%s`, command.Command, command.CommandValue, query)
+		writePair(command.Command, command.CommandValue)
 	}
 
-	return query + `\final\`
+	// The data of a getpdr response must be the last value.
+	dataLast := false
+	for k, v := range command.OtherValues {
+		if command.Command == "getpdr" && k == "data" {
+			dataLast = true
+			continue
+		}
+		writePair(k, v)
+	}
+	if dataLast {
+		writePair("data", command.OtherValues["data"])
+	}
+
+	query.WriteString(`\final\`)
+	return query.String()
 }

@@ -1,11 +1,21 @@
-import { ArrowDownToLine, Download, Eraser, Pause, Play, SquareTerminal } from "lucide-react"
+import { CircleAlert, SquareTerminal } from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 
-import { SearchInput } from "@/components/filters"
+import { FilterSelect } from "@/components/filters"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import {
+  TailView,
+  TailViewContent,
+  TailViewEmpty,
+  TailViewFilter,
+  TailViewJump,
+  TailViewLine,
+  TailViewLines,
+  TailViewLineText,
+  TailViewStatus,
+  TailViewToolbar,
+} from "@/components/ui/tail-view"
 import { api, errorMessage, list } from "@/lib/api"
 import { useInterval } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
@@ -19,12 +29,12 @@ const ANSI = /\x1b\[([0-9;]*)m/g
 
 const COLORS: Record<string, string> = {
   "30": "text-muted-foreground",
-  "31": "text-red-600 dark:text-red-400",
-  "32": "text-green-600 dark:text-green-400",
-  "33": "text-amber-600 dark:text-amber-400",
-  "34": "text-blue-600 dark:text-blue-400",
-  "35": "text-fuchsia-600 dark:text-fuchsia-400",
-  "36": "text-cyan-600 dark:text-cyan-400",
+  "31": "text-red-700 dark:text-red-400",
+  "32": "text-green-700 dark:text-green-400",
+  "33": "text-amber-700 dark:text-amber-400",
+  "34": "text-blue-700 dark:text-blue-400",
+  "35": "text-fuchsia-700 dark:text-fuchsia-400",
+  "36": "text-cyan-700 dark:text-cyan-400",
   "37": "text-foreground",
   "90": "text-muted-foreground",
 }
@@ -59,13 +69,13 @@ function AnsiLine({ text }: { text: string }) {
   }
   if (last < text.length) parts.push({ text: text.slice(last), className: cn(color, bold && "font-semibold") })
   return (
-    <>
+    <span className="min-w-0 wrap-anywhere whitespace-pre-wrap">
       {parts.map((part, i) => (
         <span key={i} className={part.className || undefined}>
           {part.text}
         </span>
       ))}
-    </>
+    </span>
   )
 }
 
@@ -76,18 +86,23 @@ function levelOf(text: string): "error" | "warn" | "other" {
   return "other"
 }
 
+const getLineText = (line: ConsoleLine) => stripAnsi(line.text)
+
+function matchesLevel(line: ConsoleLine, level: Level) {
+  if (level === "all") return true
+  const own = levelOf(line.text)
+  return own === "error" || (level === "warn" && own === "warn")
+}
+
 /** The server console, as printed in the terminal, live. */
-export function ServerConsoleCard() {
+export function ServerConsole() {
   const [lines, setLines] = useState<ConsoleLine[]>([])
   const [next, setNext] = useState(0)
   const [source, setSource] = useState<ConsoleResponse["source"]>("server")
   const [error, setError] = useState("")
-  const [paused, setPaused] = useState(false)
-  const [follow, setFollow] = useState(true)
   const [level, setLevel] = useState<Level>("all")
   const [query, setQuery] = useState("")
   const [clearedAt, setClearedAt] = useState(0)
-  const scroller = useRef<HTMLDivElement>(null)
   const loading = useRef(false)
 
   const poll = useCallback(async () => {
@@ -98,51 +113,32 @@ export function ServerConsoleCard() {
       setSource(response.source)
       setError("")
       const incoming = list(response.lines)
-      // A lower sequence number means the server restarted.
-      if (response.next < next) setLines(incoming.slice(-MAX_LINES))
-      else if (incoming.length) setLines((current) => [...current, ...incoming].slice(-MAX_LINES))
+      // A lower sequence number, or another process answering, means that the
+      // numbers started over.
+      if (response.next < next || response.source !== source) {
+        setLines(incoming.slice(-MAX_LINES))
+        setClearedAt(0)
+      } else if (incoming.length) setLines((current) => [...current, ...incoming].slice(-MAX_LINES))
       setNext(response.next)
     } catch (err) {
       setError(errorMessage(err))
     } finally {
       loading.current = false
     }
-  }, [next])
+  }, [next, source])
 
   useEffect(() => {
     void poll()
     // Only the first load; later polls run on the interval.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
-  useInterval(() => void poll(), paused ? null : 1500)
+  useInterval(() => void poll(), 1500)
 
-  const visible = useMemo(() => {
-    const needle = query.trim().toLowerCase()
-    return lines.filter((line) => {
-      if (line.seq <= clearedAt) return false
-      if (level !== "all") {
-        const lineLevel = levelOf(line.text)
-        if (level === "error" && lineLevel !== "error") return false
-        if (level === "warn" && lineLevel === "other") return false
-      }
-      return !needle || stripAnsi(line.text).toLowerCase().includes(needle)
-    })
-  }, [lines, level, query, clearedAt])
-
-  useEffect(() => {
-    const el = scroller.current
-    if (follow && el) el.scrollTop = el.scrollHeight
-  }, [visible, follow])
-
-  function onScroll() {
-    const el = scroller.current
-    if (!el) return
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 24
-    if (atBottom !== follow) setFollow(atBottom)
-  }
+  const visible = useMemo(() => lines.filter((line) => line.seq > clearedAt && matchesLevel(line, level)), [lines, level, clearedAt])
 
   function download() {
-    const text = visible.map((line) => stripAnsi(line.text)).join("\n") + "\n"
+    const needle = query.trim().toLowerCase()
+    const text = visible.map(getLineText).filter((line) => line.toLowerCase().includes(needle)).join("\n") + "\n"
     const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }))
     const a = document.createElement("a")
     a.href = url
@@ -152,73 +148,53 @@ export function ServerConsoleCard() {
   }
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <SquareTerminal className="size-4" /> Console
-        </CardTitle>
-        <CardDescription>
-          What the server prints in its terminal, live. The last {MAX_LINES.toLocaleString()} lines are kept; older ones are in the logs/ folder.
-        </CardDescription>
-        <CardAction className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={() => setPaused(!paused)}>
-            {paused ? <Play data-icon="inline-start" /> : <Pause data-icon="inline-start" />} {paused ? "Resume" : "Pause"}
+    <div className="grid gap-3">
+      {source === "backend" && (
+        <Alert>
+          <SquareTerminal />
+          <AlertTitle>Showing the backend only</AlertTitle>
+          <AlertDescription>The frontend process did not answer, so lines printed by it (game connections, restarts) are missing.</AlertDescription>
+        </Alert>
+      )}
+      {error && lines.length > 0 && (
+        <Alert variant="destructive">
+          <CircleAlert />
+          <AlertTitle>The console stopped updating</AlertTitle>
+          <AlertDescription>{error}. Trying again on its own.</AlertDescription>
+        </Alert>
+      )}
+      {/* The view starts over for another level, because its lines are counted from zero. */}
+      <TailView key={level} lines={visible} firstLineNumber={level === "all" ? visible[0]?.seq : undefined} getLineText={getLineText} filter={query} onFilterChange={setQuery} className="h-[calc(100svh-15rem)] min-h-96 gap-3">
+        <TailViewToolbar>
+          <TailViewFilter className="max-sm:max-w-none sm:max-w-80" />
+          <FilterSelect
+            label="Show"
+            value={level}
+            onChange={setLevel}
+            options={[
+              { value: "all", label: "All lines" },
+              { value: "warn", label: "Warnings and errors" },
+              { value: "error", label: "Errors only" },
+            ]}
+            className="w-48"
+          />
+          <TailViewStatus className="ml-auto" />
+          <Button variant="outline" onClick={() => setClearedAt(lines.at(-1)?.seq ?? 0)}>
+            Clear
           </Button>
-        </CardAction>
-      </CardHeader>
-      <CardContent className="grid gap-3">
-        {source === "backend" && (
-          <Alert>
-            <SquareTerminal />
-            <AlertTitle>Showing the backend only</AlertTitle>
-            <AlertDescription>The frontend process did not answer, so lines printed by it (game connections, restarts) are missing.</AlertDescription>
-          </Alert>
-        )}
-        <div className="flex flex-wrap items-center gap-2">
-          <ToggleGroup type="single" variant="outline" size="sm" value={level} onValueChange={(v) => v && setLevel(v as Level)}>
-            <ToggleGroupItem value="all">All</ToggleGroupItem>
-            <ToggleGroupItem value="warn">Warnings</ToggleGroupItem>
-            <ToggleGroupItem value="error">Errors</ToggleGroupItem>
-          </ToggleGroup>
-          <SearchInput value={query} onChange={setQuery} placeholder="Filter lines" className="w-full sm:w-64" />
-          <div className="ml-auto flex gap-1">
-            <Button variant="ghost" size="icon-sm" aria-label="Clear the view" onClick={() => setClearedAt(lines.at(-1)?.seq ?? 0)}>
-              <Eraser />
-            </Button>
-            <Button variant="ghost" size="icon-sm" aria-label="Download the visible lines" onClick={download}>
-              <Download />
-            </Button>
-          </div>
-        </div>
-        <div className="relative">
-          <div
-            ref={scroller}
-            onScroll={onScroll}
-            className="h-[60vh] min-h-72 overflow-auto rounded-lg border bg-muted/30 p-3 font-mono text-xs leading-relaxed"
-            role="log"
-            aria-live="off"
-          >
-            {visible.length === 0 ? (
-              <p className="text-muted-foreground">{error || (lines.length ? "No line matches the filter." : "Waiting for output…")}</p>
-            ) : (
-              visible.map((line) => (
-                <div key={line.seq} className="break-all whitespace-pre-wrap">
-                  <AnsiLine text={line.text} />
-                </div>
-              ))
-            )}
-          </div>
-          {!follow && (
-            <Button size="sm" variant="secondary" className="absolute right-4 bottom-4 shadow" onClick={() => setFollow(true)}>
-              <ArrowDownToLine data-icon="inline-start" /> Latest
-            </Button>
-          )}
-        </div>
-        <p className="text-xs text-muted-foreground">
-          {visible.length.toLocaleString()} of {lines.length.toLocaleString()} lines{paused ? " · paused" : ""}
-          {error && lines.length ? ` · ${error}` : ""}
-        </p>
-      </CardContent>
-    </Card>
+          <Button variant="outline" onClick={download}>
+            Download
+          </Button>
+        </TailViewToolbar>
+        <TailViewContent className="rounded-lg">
+          <TailViewLines<ConsoleLine> wrap className="scrollbar-thin py-2">
+            {(line) => <TailViewLine>{query ? <TailViewLineText>{getLineText(line)}</TailViewLineText> : <AnsiLine text={line.text} />}</TailViewLine>}
+          </TailViewLines>
+          <TailViewEmpty>{(filter) => (error ? error : filter || (lines.length && level !== "all") ? "No line matches." : "Waiting for output…")}</TailViewEmpty>
+          <TailViewJump />
+        </TailViewContent>
+      </TailView>
+      <p className="text-xs text-muted-foreground">The last {MAX_LINES.toLocaleString()} lines are kept here. Older ones are in the logs/ folder.</p>
+    </div>
   )
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"html"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -124,10 +125,10 @@ func handleGet2(game *common.GameInfo, query url.Values) []byte {
 
 func replyHTTPError(w http.ResponseWriter, errorCode int, errorString string) {
 	response := "<html>\n" +
-		"<head><title>" + errorString + "</title></head>\n" +
+		"<head><title>" + html.EscapeString(errorString) + "</title></head>\n" +
 		"<body>\n" +
-		"<center><h1>" + errorString + "</h1></center>\n" +
-		"<hr><center>" + serverName + "</center>\n" +
+		"<center><h1>" + html.EscapeString(errorString) + "</h1></center>\n" +
+		"<hr><center>" + html.EscapeString(serverName) + "</center>\n" +
 		"</body>\n" +
 		"</html>\n"
 

@@ -1,6 +1,7 @@
 package gamestats
 
 import (
+	"bytes"
 	"dwc-server-advanced/common"
 	"dwc-server-advanced/database"
 	"dwc-server-advanced/gpcm"
@@ -59,7 +60,8 @@ func StartServer(reload bool) {
 		// Load state
 		file, err := os.Open("state/gstats_sessions.gob")
 		if err != nil {
-			panic(err)
+			logging.Error("GSTATS", "Cannot restore the saved sessions:", err)
+			return
 		}
 		defer func() {
 			common.ShouldNotError(file.Close())
@@ -84,12 +86,19 @@ func StartServer(reload bool) {
 
 func Shutdown() {
 	// Save state
-	file, err := os.OpenFile("state/gstats_sessions.gob", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	common.ShouldNotError(err)
+	defer db.Close()
+
+	file, err := os.OpenFile("state/gstats_sessions.gob", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		logging.Error("GSTATS", "Cannot save the sessions:", err)
+		return
+	}
 	defer func() {
 		common.ShouldNotError(file.Close())
 	}()
-	defer db.Close()
+
+	mutex.RLock()
+	defer mutex.RUnlock()
 
 	encoder := gob.NewEncoder(file)
 	common.ShouldNotError(encoder.Encode(sessionsByConnIndex))
@@ -137,9 +146,10 @@ func NewConnection(index uint64, address string) {
 }
 
 func CloseConnection(index uint64) {
-	mutex.RLock()
+	mutex.Lock()
 	session := sessionsByConnIndex[index]
-	mutex.RUnlock()
+	delete(sessionsByConnIndex, index)
+	mutex.Unlock()
 
 	if session == nil {
 		logging.Error("GSTATS", "Cannot find session for this connection index:", aurora.Cyan(index))
@@ -147,10 +157,30 @@ func CloseConnection(index uint64) {
 	}
 
 	logging.Notice(session.ModuleName, "Connection closed")
+}
 
-	mutex.Lock()
-	delete(sessionsByConnIndex, index)
-	mutex.Unlock()
+// decryptMessage decodes one or more encrypted packets. The key starts again
+// after every \final\, which is itself sent in clear.
+func decryptMessage(data []byte) string {
+	final := []byte(`\final\`)
+
+	decrypted := strings.Builder{}
+	decrypted.Grow(len(data))
+	p := 0
+	for i := 0; i < len(data); i++ {
+		if bytes.HasPrefix(data[i:], final) {
+			decrypted.Write(final)
+
+			i += len(final) - 1
+			p = 0
+			continue
+		}
+
+		decrypted.WriteRune(rune(data[i] ^ "GameSpy3D"[p]))
+		p = (p + 1) % 9
+	}
+
+	return decrypted.String()
 }
 
 func HandlePacket(index uint64, data []byte) {
@@ -163,16 +193,18 @@ func HandlePacket(index uint64, data []byte) {
 		return
 	}
 
-	defer func() {
-		if r := recover(); r != nil {
-			logging.Error(session.ModuleName, "Panic:", r)
-		}
-	}()
+	defer logging.RecoverPacket("gamestats", session.RemoteAddr)
 
 	// Enforce maximum buffer size
 	length := len(session.ReadBuffer) + len(data)
 	if length > 0x4000 {
+		// The buffer can never be completed, so the session is lost
 		logging.Error(session.ModuleName, "Buffer overflow")
+		logging.ReportMalformedPacket("gamestats", session.RemoteAddr, "message too long")
+		session.ReadBuffer = nil
+		if err := common.CloseConnection(ServerName, session.ConnIndex); err != nil {
+			logging.Error(session.ModuleName, "Failed to close connection:", err)
+		}
 		return
 	}
 
@@ -183,30 +215,14 @@ func HandlePacket(index uint64, data []byte) {
 		return
 	}
 
-	// Decrypt the data, can decrypt multiple packets
-	decrypted := strings.Builder{}
-	decrypted.Grow(length)
-	p := 0
-	for i := 0; i < length; i++ {
-		if string(session.ReadBuffer[i:i+7]) == `\final\` {
-			decrypted.WriteString(`\final\`)
-
-			i += 6
-			p = 0
-			continue
-		}
-
-		decrypted.WriteRune(rune(session.ReadBuffer[i] ^ "GameSpy3D"[p]))
-		p = (p + 1) % 9
-	}
-
-	message := decrypted.String()
+	message := decryptMessage(session.ReadBuffer)
 	session.ReadBuffer = []byte{}
 
 	commands, err := common.ParseGameStatsMessage(message)
 	if err != nil {
 		logging.Error(session.ModuleName, "Error parsing message:", err.Error())
 		logging.Error(session.ModuleName, "Raw data:", message)
+		logging.ReportMalformedPacket("gamestats", session.RemoteAddr, err.Error())
 		session.replyError(gpcm.ErrParse)
 		return
 	}

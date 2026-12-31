@@ -117,7 +117,8 @@ func login(moduleName string, fields map[string][]byte) map[string]string {
 			return param
 		}
 
-		gsbrcd = append(gamecd[:3], 'J')
+		// Copied, so the gamecd field itself stays unchanged
+		gsbrcd = []byte{gamecd[0], gamecd[1], gamecd[2], 'J'}
 	}
 
 	copy(token.GsbrCode[:], gsbrcd)
@@ -142,7 +143,7 @@ func login(moduleName string, fields map[string][]byte) map[string]string {
 		return param
 	}
 
-	isWii := len(unitcd) > 1 || unitcd[0] != '0'
+	isWii := len(unitcd) != 1 || unitcd[0] != '0'
 	var endianness binary.ByteOrder
 	switch isWii {
 	case false:

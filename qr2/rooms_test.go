@@ -138,58 +138,6 @@ func TestEndMKWRaceForceDisconnectRequiresPeerLinks(t *testing.T) {
 	}
 }
 
-func TestBuildMKWRacePayloadEndMessagesUsesWWFCCommand(t *testing.T) {
-	host := &Session{
-		Authenticated: true,
-		Data:          map[string]string{"dwc_pid": "1001"},
-		SearchID:      (uint64(29900) << 32) | 0x7f000001,
-	}
-	peer := &Session{
-		Authenticated: true,
-		Data:          map[string]string{"dwc_pid": "1002"},
-		SearchID:      (uint64(29901) << 32) | 0x7f000002,
-	}
-	group := &Group{
-		GameName: "mariokartwii",
-		server:   host,
-		players: map[*Session]bool{
-			host: true,
-			peer: true,
-		},
-	}
-
-	mutex.Lock()
-	messages := buildMKWRacePayloadEndMessagesLocked(group)
-	mutex.Unlock()
-
-	if len(messages) != 2 {
-		t.Fatalf("buildMKWRacePayloadEndMessagesLocked() made %d messages, want 2", len(messages))
-	}
-	if messages[0].receiver != host {
-		t.Fatal("first message receiver is not host")
-	}
-	if messages[1].receiver != peer {
-		t.Fatal("second message receiver is not peer")
-	}
-
-	for _, msg := range messages {
-		message := msg.message
-		if len(message) != 0x14 {
-			t.Fatalf("message length = %d, want 20", len(message))
-		}
-		if message[8] != common.MatchWWFCMKWRaceEnd {
-			t.Fatalf("message command = 0x%02x, want WWFC_MKW_RACE_END", message[8])
-		}
-		data, ok := common.DecodeMatchCommand(message[8], message[0x14:], 90)
-		if !ok {
-			t.Fatal("failed to decode generated WWFC_MKW_RACE_END message")
-		}
-		if data.Command != common.MatchWWFCMKWRaceEnd {
-			t.Fatalf("decoded command = 0x%02x, want WWFC_MKW_RACE_END", data.Command)
-		}
-	}
-}
-
 func TestBuildMKWRaceForceDisconnectMessagesUsesServerCloseClient(t *testing.T) {
 	host := &Session{
 		Authenticated: true,

@@ -195,27 +195,25 @@ var (
 		},
 	}
 
-	WWFCMsgProfileBannedTOS = WWFCErrorMessage{
+	WWFCMsgProfileBanned = WWFCErrorMessage{
 		ErrorCode: 22002,
 		MessageRMC: map[byte]string{
 			LangEnglish: "" +
-				"You are banned from %[4]s\n" +
-				"due to a violation of the\n" +
-				"Terms of Service.\n" +
+				"You are banned from\n" +
+				"%[4]s.\n" +
 				"\n" +
 				"Error Code: %[1]d\n",
 		},
 	}
 
-	WWFCMsgProfileBannedTOSNow = WWFCErrorMessage{
+	WWFCMsgProfileBannedCustom = WWFCErrorMessage{
 		ErrorCode: 22002,
 		MessageRMC: map[byte]string{
 			LangEnglish: "" +
-				"You are banned from %[4]s\n" +
-				"due to a violation of the\n" +
-				"Terms of Service.\n" +
-				"\n" +
-				"Error Code: %[1]d\n",
+				"You are banned from\n" +
+				"%[4]s.\n" +
+				"Reason: %[3]s\n" +
+				"Error Code: %[1]d",
 		},
 	}
 
@@ -514,7 +512,7 @@ func ListWWFCMessages() []WWFCMessageEntry {
 	}{
 		{WWFCMsgUnknownLoginError, "Login failed", "The game could not complete login.", "Reconnect once. If it keeps happening, check the server status or ask staff to check the login logs."},
 		{WWFCMsgDolphinSetupRequired, "Dolphin setup required", "Dolphin is missing required Wii network setup.", "Use a Dolphin NAND with Wii network setup, install the required certificates, then reconnect."},
-		{WWFCMsgProfileBannedTOS, "Account banned", "This game profile is banned from the service.", "Check the ban reason on the website or contact the moderation team."},
+		{WWFCMsgProfileBanned, "Account banned", "This game profile is banned from the service. The in-game message may include a reason.", "Check the ban reason on the website or contact the moderation team."},
 		{WWFCMsgProfileRestricted, "Public matchmaking blocked", "This game profile cannot enter public matchmaking.", "Use friends or private rooms if allowed, or contact the moderation team."},
 		{WWFCMsgProfileRestrictedNow, "Public matchmaking blocked", "This game profile was just blocked from public matchmaking.", "Use friends or private rooms if allowed, or contact the moderation team."},
 		{WWFCMsgProfileRestrictedCustom, "Public matchmaking blocked", "This game profile cannot enter public matchmaking. The in-game message may include a reason.", "Read the in-game reason, then contact the moderation team if you think this is wrong."},
@@ -561,7 +559,8 @@ func disabledGameMessage(game common.DisabledGame) WWFCErrorMessage {
 	return WWFCErrorMessage{
 		ErrorCode: game.ErrorCode,
 		MessageRMC: map[byte]string{
-			LangEnglish: msg + "\n\nError Code: %[1]d",
+			// The text comes from the panel and is no format string
+			LangEnglish: strings.ReplaceAll(msg, "%", "%%") + "\n\nError Code: %[1]d",
 		},
 	}
 }
@@ -670,6 +669,8 @@ func (err GPError) GetMessageTranslate(gameName string, region byte, lang byte, 
 				wwfcMessage = &WWFCMsgKickedModerator
 			case WWFCMsgKickedRoomHostCustom.MessageRMC[LangEnglish]:
 				wwfcMessage = &WWFCMsgKickedRoomHost
+			case WWFCMsgProfileBannedCustom.MessageRMC[LangEnglish]:
+				wwfcMessage = &WWFCMsgProfileBanned
 			case WWFCMsgProfileRestrictedCustom.MessageRMC[LangEnglish]:
 				wwfcMessage = &WWFCMsgProfileRestricted
 			case WWFCMsgProfileRestrictedNowCustom.MessageRMC[LangEnglish]:
@@ -702,7 +703,7 @@ func (g *GameSpySession) replyError(gpErr GPError) {
 			if err != nil {
 				logging.Error("GPCM", "Failed to send packet:", err)
 			}
-			common.ShouldNotError(common.CloseConnection(ServerName, g.ConnIndex))
+			g.closeConnection()
 		}
 		logging.Event("gpcm_returned_error", map[string]any{
 			"profile_id":   g.User.ProfileId,
@@ -725,7 +726,7 @@ func (g *GameSpySession) replyError(gpErr GPError) {
 		if err != nil {
 			logging.Error("GPCM", "Failed to send packet:", err)
 		}
-		common.ShouldNotError(common.CloseConnection(ServerName, g.ConnIndex))
+		g.closeConnection()
 	}
 
 	logging.Event("gpcm_returned_error", map[string]any{
@@ -735,4 +736,12 @@ func (g *GameSpySession) replyError(gpErr GPError) {
 		"fatal":          gpErr.Fatal,
 		"dwc_error_code": wwfcErrorCode,
 	})
+}
+
+// closeConnection asks the frontend to close the connection, which fails when
+// the client closed it first.
+func (g *GameSpySession) closeConnection() {
+	if err := common.CloseConnection(ServerName, g.ConnIndex); err != nil {
+		logging.Info(g.ModuleName, "Connection was already closed:", err)
+	}
 }

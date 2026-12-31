@@ -2,12 +2,14 @@ package nas
 
 import (
 	"context"
+	"crypto/tls"
 	"dwc-server-advanced/api"
 	"dwc-server-advanced/common"
 	"dwc-server-advanced/gamestats"
 	"dwc-server-advanced/logging"
 	"dwc-server-advanced/race"
 	"dwc-server-advanced/sake"
+	"html"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -37,6 +39,10 @@ var hostMuxes = map[*regexp.Regexp]*http.ServeMux{
 	regexp.MustCompile(`(\.|^)sake\.(gs\.|gamespy\.com$)`):        sakeMux,
 	regexp.MustCompile(`(\.|^)race\.(gs\.|gamespy\.com$)`):        raceMux,
 }
+
+// maxGameRequestBody limits what a game may send in one request. The largest
+// legitimate body is a ghost upload, which stays far below this.
+const maxGameRequestBody = 4 << 20
 
 func StartServer(reload bool) {
 	// Get config
@@ -92,7 +98,7 @@ func StartServer(reload bool) {
 	if config.EnableHTTPS {
 		tlsServer = &http.Server{
 			Addr:        *config.NASAddressHTTPS + ":" + config.NASPortHTTPS,
-			Handler:     server.Handler,
+			Handler:     http.HandlerFunc(handleTLSRequest),
 			IdleTimeout: server.IdleTimeout,
 			ReadTimeout: server.ReadTimeout,
 		}
@@ -115,16 +121,34 @@ func Shutdown() {
 	ctx, release := context.WithTimeout(context.Background(), 10*time.Second)
 	defer release()
 
+	api.StopEventStreams()
+	if tlsServer != nil {
+		if err := tlsServer.Shutdown(ctx); err != nil {
+			logging.Error("NAS-TLS", "Error on HTTPS shutdown:", err)
+		}
+	}
+
 	err := server.Shutdown(ctx)
 	if err != nil {
 		logging.Error("NAS", "Error on HTTP shutdown:", err)
 	}
 }
 
+// handleTLSRequest marks requests that arrived over HTTPS. The TLS layer is a
+// custom one, so net/http cannot see it, and the panel needs to know in order
+// to set secure cookies.
+func handleTLSRequest(w http.ResponseWriter, r *http.Request) {
+	if r.TLS == nil {
+		r.TLS = &tls.ConnectionState{HandshakeComplete: true}
+	}
+	handleRequest(w, r)
+}
+
 func handleRequest(w http.ResponseWriter, r *http.Request) {
 	// Check for host-specific muxes
 	for regex, mux := range hostMuxes {
 		if regex.MatchString(r.Host) {
+			r.Body = http.MaxBytesReader(w, r.Body, maxGameRequestBody)
 			mux.ServeHTTP(w, r)
 			return
 		}
@@ -148,10 +172,10 @@ func handleRootOrUnknown(w http.ResponseWriter, r *http.Request) {
 
 func replyHTTPError(w http.ResponseWriter, errorCode int, errorString string) {
 	response := "<html>\n" +
-		"<head><title>" + errorString + "</title></head>\n" +
+		"<head><title>" + html.EscapeString(errorString) + "</title></head>\n" +
 		"<body>\n" +
-		"<center><h1>" + errorString + "</h1></center>\n" +
-		"<hr><center>" + serverName + "</center>\n" +
+		"<center><h1>" + html.EscapeString(errorString) + "</h1></center>\n" +
+		"<hr><center>" + html.EscapeString(serverName) + "</center>\n" +
 		"</body>\n" +
 		"</html>\n"
 

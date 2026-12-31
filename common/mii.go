@@ -6,13 +6,18 @@ import "encoding/binary"
 // https://wiibrew.org/wiki/Mii_Data
 // https://github.com/kiwi515/ogws/tree/master/src/RVLFaceLib
 
+// RawMiiSize is the size of the Mii data sent by the games, in bytes.
+const RawMiiSize = 0x4C
+
 type RawMii struct {
-	Data [0x4C]byte
+	Data [RawMiiSize]byte
 }
 
+// RawMiiFromBytes reads the first RawMiiSize bytes. The rest stays zero when
+// data is shorter.
 func RawMiiFromBytes(data []byte) RawMii {
-	var miiData [0x4C]byte
-	copy(miiData[:], data[:0x4C])
+	var miiData [RawMiiSize]byte
+	copy(miiData[:], data)
 	return RawMii{Data: miiData}
 }
 

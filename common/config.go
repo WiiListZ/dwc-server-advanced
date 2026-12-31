@@ -3,6 +3,7 @@ package common
 import (
 	"dwc-server-advanced/logging"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -90,6 +91,7 @@ type UpdatesConfig struct {
 }
 
 type EventReportingConfig struct {
+	// LogToDatabase stores events for the activity log of the panel.
 	LogToDatabase bool                    `xml:"logToDatabase" yaml:"logToDatabase"`
 	Webhooks      []logging.WebhookConfig `xml:"discord>webhook" yaml:"webhooks"`
 }
@@ -124,6 +126,8 @@ func GetConfig() Config {
 	return config
 }
 
+var errNoConfigFile = errors.New("no config file found; copy config_example.yml to config.yml")
+
 func readConfigFile() ([]byte, string, error) {
 	if path := strings.TrimSpace(os.Getenv("WWFC_CONFIG")); path != "" {
 		data, err := os.ReadFile(path)
@@ -143,18 +147,19 @@ func readConfigFile() ([]byte, string, error) {
 		}
 	}
 
-	return nil, "", fmt.Errorf("no config file found; copy config_example.yml to config.yml")
+	return nil, "", errNoConfigFile
 }
 
 func parseConfig(data []byte, path string) (Config, error) {
 	config := Config{
-		AllowDefaultDolphinKeys:     true,
-		AllowMultipleDeviceIDs:      "never",
+		AllowDefaultDolphinKeys: true,
+		// Empty until the file sets it, see normalizeDeviceIDMode
 		AllowConnectWithoutDeviceID: false,
 		ServerName:                  "WFC Server",
 		ShowWelcomeMessage:          true,
 		KeepRevokedBans:             true,
 		BanHistoryDays:              30,
+		EventReporting:              EventReportingConfig{LogToDatabase: true},
 		Profiles:                    ProfilesConfig{Enabled: true},
 		Updates: UpdatesConfig{
 			Enabled:              true,
@@ -242,18 +247,34 @@ func parseConfig(data []byte, path string) (Config, error) {
 		config.BackendFrontendAddress = config.FrontendAddress
 	}
 
-	if config.AllowMultipleDeviceIDs == "true" || config.AllowMultipleDeviceIDs == "yes" {
-		config.AllowMultipleDeviceIDs = "always"
-	} else if config.AllowMultipleDeviceIDs != "SameIPAddress" {
-		config.AllowMultipleDeviceIDs = "never"
-	}
+	config.AllowMultipleDeviceIDs = normalizeDeviceIDMode(config.AllowMultipleDeviceIDs)
 
 	return config, nil
 }
 
+// Values of allowMultipleDeviceIDs.
+const (
+	DeviceIDModeStrict        = "strict"
+	DeviceIDModeSameIPAddress = "SameIPAddress"
+	DeviceIDModeAlways        = "always"
+)
+
+// normalizeDeviceIDMode reads allowMultipleDeviceIDs. Up to version 1.0.5 a
+// missing key and "never", which the setup wizard wrote into every config, let
+// players change console all the same. They keep doing so: enforcing them now
+// would lock players out of servers that only installed an update.
+func normalizeDeviceIDMode(mode string) string {
+	switch mode {
+	case DeviceIDModeStrict, DeviceIDModeSameIPAddress:
+		return mode
+	default:
+		return DeviceIDModeAlways
+	}
+}
+
 func (c *EventReportingConfig) UnmarshalYAML(value *yaml.Node) error {
 	var decoded struct {
-		LogToDatabase bool                    `yaml:"logToDatabase"`
+		LogToDatabase *bool                   `yaml:"logToDatabase"`
 		Webhooks      []logging.WebhookConfig `yaml:"webhooks"`
 		Discord       struct {
 			Webhooks []logging.WebhookConfig `yaml:"webhooks"`
@@ -265,7 +286,11 @@ func (c *EventReportingConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 
-	c.LogToDatabase = decoded.LogToDatabase
+	// A missing key keeps the default: without it the activity log of the
+	// panel would silently stay empty.
+	if decoded.LogToDatabase != nil {
+		c.LogToDatabase = *decoded.LogToDatabase
+	}
 	c.Webhooks = append(decoded.Webhooks, decoded.Discord.Webhooks...)
 	c.Webhooks = append(c.Webhooks, decoded.Discord.Webhook...)
 
